@@ -3,6 +3,8 @@
 //          [--hidden LAYER FILE] [--timing] [--capacity N] [--spv DIR]
 // Greedy continuation IDs go to stdout; per-token timing to stderr.
 #include "model.hpp"
+#include "qwen4_detail.hpp"
+#include <bit>
 #include "sampler.hpp"
 #include "serve.hpp"
 
@@ -13,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <sstream>
 #include <string>
 
@@ -27,7 +30,7 @@ static std::vector<uint32_t> parse_ids(const std::string &s) {
 }
 
 int main(int argc, char **argv) try {
-  bool checkDecode = false, checkMtp = false, checkVerify = false;
+  bool checkDecode = false, checkMtp = false, checkVerify = false, verifyDetail = false;
   std::string model, spv, logitsFile, hiddenFile, traceFile, probeW, probeIn, probeOut;
   uint32_t probeE = 0;
   bool serve = false, prefillMode = false;
@@ -93,9 +96,11 @@ int main(int argc, char **argv) try {
     else if (a == "--spec-k") { o.specK = uint32_t(std::stoul(next())); if (o.specK) o.mtp = true; }
     else if (a == "--mtp-vocab") { o.mtpVocab = uint32_t(std::stoul(next())); o.mtpVocabSet = true; }
     else if (a == "--check-mtp") { checkMtp = true; o.mtp = true; }
+    else if (a == "--verify-detail") verifyDetail = o.verifyDetail = true;
     else if (a == "--check-verify") { checkVerify = true; o.mtp = true; }
     else throw std::runtime_error("unknown argument " + a);
   }
+  if (verifyDetail && !checkVerify) throw std::runtime_error("--verify-detail requires --check-verify");
   if (o.lora.empty() && o.loraScale != 1)
     throw std::runtime_error("--lora-scale requires --lora");
   if (!layersIn.empty()) {
@@ -428,10 +433,46 @@ int main(int argc, char **argv) try {
     auto argmax = [](const std::vector<float> &x) {
       return size_t(std::max_element(x.begin(), x.end()) - x.begin());
     };
+    const auto detail = [&](const char *kind, uint32_t width, uint32_t row,
+                            const std::vector<float> &candidate, const std::vector<float> &reference,
+                            bool top) {
+      if (candidate.size() != reference.size() || candidate.empty())
+        throw std::runtime_error("check-verify: invalid logit row");
+      double maxError = 0;
+      size_t errorId = 0;
+      for (size_t j = 0; j < candidate.size(); ++j) {
+        if (!std::isfinite(candidate[j]) || !std::isfinite(reference[j]))
+          throw std::runtime_error("check-verify: nonfinite logit");
+        double e = std::abs(double(candidate[j]) - double(reference[j]));
+        if (e > maxError) { maxError = e; errorId = j; }
+      }
+      std::printf("verify-detail %s T=%u row=%u pos=%zu max_abs=%.9g id=%zu KL(candidate||reference)=%.9g argmax=%zu/%zu\n",
+                  kind, width, row, prefix.size() + row, maxError, errorId,
+                  kl_div(candidate, reference), argmax(candidate), argmax(reference));
+      if (!top) return;
+      for (const auto *logits : {&candidate, &reference}) {
+        std::vector<size_t> order(logits->size());
+        std::iota(order.begin(), order.end(), size_t(0));
+        const size_t n = std::min(size_t(20), order.size());
+        std::partial_sort(order.begin(), order.begin() + n, order.end(), [&](size_t x, size_t y) {
+          return (*logits)[x] != (*logits)[y] ? (*logits)[x] > (*logits)[y] : x < y;
+        });
+        std::printf("verify-detail top20 %s T=%u row=%u %s:", kind, width, row,
+                    logits == &candidate ? "candidate" : "reference");
+        for (size_t i = 0; i < n; ++i) {
+          const size_t id = order[i];
+          std::printf(" %zu=%.9g(ref=%.9g,batch=%.9g)", id, (*logits)[id], reference[id], candidate[id]);
+        }
+        std::printf("\n");
+      }
+    };
     // Reference: (maxV + 1) sequential step() calls.
     std::vector<std::vector<float>> ref(maxV + 1);
-    for (uint32_t i = 0; i < maxV + 1; ++i)
+    std::vector<std::vector<float>> stepStages(maxV);
+    for (uint32_t i = 0; i < maxV + 1; ++i) {
       ref[i] = m.step(tail[i]);
+      if (verifyDetail && i < maxV) stepStages[i] = m.verify_detail();
+    }
     for (uint32_t T = 2; T <= maxV; ++T) {
       m.restore(0);
       std::vector<uint32_t> batch(tail.begin(), tail.begin() + T);
@@ -452,6 +493,83 @@ int main(int argc, char **argv) try {
       if (o.timing && T == 4) {
         for (auto &[k, v] : m.last_timing())
           std::fprintf(stderr, "   %-12s %8.3f ms\n", k.c_str(), v);
+      }
+      if (verifyDetail) {
+        const auto &stages = m.verify_detail();
+        if (!stages.empty()) {
+          const auto &cfg = m.config();
+          const eng::q4::Detail layout(cfg);
+          if (stages.size() != T * layout.stride) throw std::runtime_error("invalid batch trace");
+          for (uint32_t row = 0; row < T; ++row) {
+            const auto &step = stepStages[row];
+            if (step.size() != layout.stride) throw std::runtime_error("invalid step trace");
+            const float *batchRow = stages.data() + row * layout.stride;
+            auto delta = [&](const char *stage, size_t index, size_t off, size_t count) {
+              double peak = 0, sq = 0;
+              size_t at = 0;
+              for (size_t j = 0; j < count; ++j) {
+                const double d = double(batchRow[off+j]) - step[off+j];
+                if (!std::isfinite(d)) throw std::runtime_error("nonfinite trace");
+                if (std::abs(d) > peak) { peak = std::abs(d); at = j; }
+                sq += d*d;
+              }
+              std::printf("verify-stage T=%u %s index=%zu max_abs=%.9g element=%zu rms=%.9g "
+                          "row=%u pos=%zu batch=%.9g step=%.9g\n", T, stage, index, peak, at,
+                          std::sqrt(sq/count), row, prefix.size()+row, batchRow[off+at], step[off+at]);
+            };
+            const size_t size = size_t(cfg.hidden) * cfg.hcCount;
+            bool firstAttention = true;
+            for (size_t i = 0; i < cfg.layers; ++i) {
+              if (cfg.fullAttention[i] && firstAttention) {
+                delta("QSA-q", i, layout.tap(10), layout.width[10]);
+                delta("QSA-gated", i, layout.tap(11), layout.width[11]);
+                firstAttention = false;
+              }
+              for (size_t j = 0; j < cfg.topK; ++j) {
+                size_t k = layout.routes + i*cfg.topK + j;
+                auto a = std::bit_cast<uint32_t>(batchRow[k]), b = std::bit_cast<uint32_t>(step[k]);
+                if (a != b) std::printf("verify-route T=%u row=%u layer=%zu rank=%zu ids=%u/%u\n",
+                                        T,row,i,j,a,b);
+              }
+              delta(cfg.fullAttention[i] ? "QSA-layer-residual" : "GDN-layer-residual", i, i*size, size);
+            }
+            delta("head-hc-mixed", 0, layout.head, cfg.hidden);
+            const size_t off = layout.head + cfg.hidden;
+            detail("head-pre-lora", T, row, {batchRow+off,batchRow+off+cfg.vocab},
+                   {step.begin()+off,step.begin()+off+cfg.vocab}, row == 0);
+            if (!cfg.fullAttention[0]) {
+              const char *names[] = {"L0-hc-attn", "L0-gdn-qkv", "L0-gdn-conv", "L0-gdn-gated",
+                                     "L0-gdn-output", "L0-hc-ffn", "L0-shared-gate-up", "L0-shared-down",
+                                     "L0-gdn-ab", "L0-gdn-z"};
+              for (size_t k : {0,1,8,9,2,3,4,5,6,7}) {
+                if ((k == 6 || k == 7) && !m.checkpoint().is_exl3()) continue;
+                delta(names[k], 0, layout.tap(k), layout.width[k]);
+              }
+            }
+          }
+        }
+        int first = -1;
+        for (uint32_t i = 0; i < T; ++i) {
+          detail("verify-vs-step", T, i, vlg[i], ref[i], true);
+          if (first < 0 && argmax(vlg[i]) != argmax(ref[i])) first = int(i);
+        }
+        std::printf("verify-detail T=%u first_argmax_mismatch_row=%d absolute_pos=%lld\n",
+                    T, first, first < 0 ? -1LL : static_cast<long long>(prefix.size()) + first);
+        // Restore between every run. The last run must be the original batch
+        // before verify_commit uses its hidden state and per-position buffers.
+        std::vector<std::vector<float>> replay;
+        if (!m.restore(0)) throw std::runtime_error("verify-detail: snapshot restore failed");
+        m.verify_forward(batch, replay);
+        for (uint32_t j = 0; j < T; ++j)
+          detail("replay-control", T, j, replay.at(j), vlg.at(j), false);
+        auto alternate = batch;
+        for (uint32_t j = 1; j < T; ++j)
+          alternate[j] = uint32_t((uint64_t(alternate[j]) + 1) % ref[0].size());
+        if (!m.restore(0)) throw std::runtime_error("verify-detail: snapshot restore failed");
+        m.verify_forward(alternate, replay);
+        detail("future-token-control", T, 0, replay.at(0), vlg.at(0), false);
+        if (!m.restore(0)) throw std::runtime_error("verify-detail: snapshot restore failed");
+        m.verify_forward(batch, vlg);
       }
       // Test partial rollback: keep = T / 2 (strictly < T), then step(tail[keep]).
       uint32_t keep = std::max(1u, T / 2);

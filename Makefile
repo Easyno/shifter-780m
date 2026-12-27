@@ -147,3 +147,11 @@ $(BUILD)/k12_shared_sq: tests/k12_shared_sq.cpp $(BUILD)/vk.o
 
 test-k12-shared-sq: $(BUILD)/k12_shared_sq $(BUILD)/spv/.stamp
 	$<
+
+.PHONY: test-k12-parity
+$(BUILD)/k12_parity: tests/k12_parity.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -Isrc $^ -lvulkan -o $@
+
+test-k12-parity: $(BUILD)/k12_parity $(BUILD)/k12_shared_sq $(BUILD)/spv/.stamp
+	$(BUILD)/k12_shared_sq --dense
+	$(BUILD)/k12_parity

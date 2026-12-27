@@ -4,6 +4,7 @@
 #include "ggml_ref.hpp"
 #include "qwen4_lora.hpp"
 #include "qwen4_shared.hpp"
+#include "qwen4_detail.hpp"
 
 #include <algorithm>
 #include <array>
@@ -589,7 +590,9 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
 
   uint64_t logitsRegion = uint64_t(mtpEnabled_ ? MaxVerify : 1u) * c.vocab * 4;
   ioLogitsOff_ = uint64_t(HCD) * 4 + 256;
-  ioEmbedOff_ = (ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4 + 4095) & ~uint64_t(4095);
+  verifyDetailOff_ = ioLogitsOff_ + logitsRegion + uint64_t(c.layers) * H * 4;
+  const uint64_t detailBytes = opt_.verifyDetail ? q4::Detail(c).stride * MaxVerify * 4 : 0;
+  ioEmbedOff_ = (verifyDetailOff_ + detailBytes + 4095) & ~uint64_t(4095);
   // Reserve 3 * chunk * H * 4 at ioEmbedOff_: [0..chunk) = token embeddings,
   // [chunk..3*chunk) = double-buffered async PLE staging slots.
   io_ = gpu_.alloc_host(ioEmbedOff_ + 3ull * opt_.chunk * H * 4, "qwen4 io");
@@ -1263,7 +1266,12 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         gpu_.dispatch(pipe_["attn_merge"], mg, c.heads);
       } else {
         const uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
-        if (gpu_.info().cooperativeMatrix) {
+        if (kvQ8_ && ck_.weight(p + "attention.query").dqBits == 5) {
+          // WMMA rounds Q, probabilities and dequantized V to half. Use
+          // decode arithmetic for all T rows in parallel, sharing K/V.
+          AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0 + 1, opt_.capacity, chunks};
+          gpu_.dispatch(pipe_["attn_dec"], at, c.kvHeads, chunks, T);
+        } else if (gpu_.info().cooperativeMatrix) {
           AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0, opt_.capacity, chunks};
           gpu_.dispatch(pipe_.at("attn_dec_b" + std::to_string(T)), at, c.kvHeads, chunks);
         } else {
@@ -1421,6 +1429,15 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   const uint64_t S = scratch_.address;
   auto R = [&](const char *n) { return S + off_[n]; };
   const std::string p = T4(i);
+  const auto tap = [&](uint32_t slot, const vk::Buffer &buf, uint64_t off, uint32_t n) {
+    if (!opt_.verifyDetail) return;
+    if (slot < 10 ? (i != 0 || c.fullAttention[0]) : attnIdx != 0) return;
+    const q4::Detail layout(c);
+    if (layout.width.at(slot) != n || off + uint64_t(n) * 4 > buf.size)
+      throw sq::Error("verify-detail: invalid tap extent");
+    gpu_.copy(buf, off, io_, verifyDetailOff_ + layout.tap(slot) * 4, uint64_t(n) * 4);
+    gpu_.barrier();
+  };
 
   // Optional PLE injection at layer 1 (before hc_attn)
   const bool isPle = pleTable_ && std::find(c.pleLayers.begin(), c.pleLayers.end(), i) != c.pleLayers.end();
@@ -1449,6 +1466,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   }
   qwen4_hc_mix(p + "hc_attn", true, R("xn"), 1, R("cur"), R("hc_inj"), false, false, true);
   stamp("hc.attn");
+    tap(0, scratch_, off_["cur"], H);
 
   if (!c.fullAttention[i]) {
     const uint64_t gdnBytes = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
@@ -1461,9 +1479,13 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     qwen4_linear(p + "gdn.query", R("cur"), 1, R("big"), 12288, 0, 0, 0, false, false);
     gpu_.barrier();
     stamp("gdn.in");
+    tap(1, scratch_, off_["big"], C);
+    tap(8, scratch_, off_["ab"], 2 * c.linValueHeads);
+    tap(9, scratch_, off_["big"] + C * 4, c.linValueHeads * 128);
     ConvPush cv{R("big"), addr(p + "gdn.convolution"), ring, R("conv"), C, c.linKeyHeads, 128, c.eps};
     gpu_.dispatch(pipe_["gdn_conv"], cv, C / 128);
     gpu_.barrier();
+    tap(2, scratch_, off_["conv"], C);
     RecPush rc{R("conv"), R("ab"), addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"),
                st, R("gated"), addr(p + "gdn.norm"), R("big") + uint64_t(C) * 4,
                c.linKeyHeads, c.linValueHeads, c.eps};
@@ -1479,11 +1501,15 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     }
     gpu_.barrier();
     stamp("gdn.core");
+    tap(3, scratch_, off_["gated"], c.linValueHeads * 128);
     qwen4_linear(p + "gdn.output", R("gated"), 1, R("tmp"), H, 0, 0, 0, false, false);
     gpu_.barrier();
     stamp("gdn.out");
+    tap(4, scratch_, off_["tmp"], H);
   } else {
     qwen4_record_qsa_layer(p, attnIdx, R("cur"), 1, pos0, R("tmp"), false, false, false);
+    tap(10, scratch_, off_["q"], c.heads * 256);
+    tap(11, scratch_, off_["attn_o"], c.heads * 256);
   }
 
   HcCombinePush hc1{R("res"), R("tmp"), 0, 0, 0, R("hc_inj"), addr(p + "hc_ffn.norm"), R("xn"), R("a8"), H, 0, Rec8k, c.eps};
@@ -1491,6 +1517,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   gpu_.barrier();
   qwen4_hc_mix(p + "hc_ffn", true, R("xn"), 1, R("cur"), R("hc_inj"), false, false, true);
   stamp("hc.ffn");
+    tap(5, scratch_, off_["cur"], H);
 
   // MoE + shared expert (overlap 1-WG shared-gate quant with router!)
   const sq::Weight &gw = ck_.weight(p + "moe.experts.0.gate");
@@ -1510,6 +1537,11 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, 1);
   gpu_.barrier();
+  if (opt_.verifyDetail) {
+    const q4::Detail layout(c);
+    gpu_.copy(scratch_, off_["sel"], io_, verifyDetailOff_ + (layout.routes + i * E) * 4, E * 4);
+    gpu_.barrier();
+  }
   stamp("router");
 
   if (gw.codec == sq::Codec::EXL3) {
@@ -1543,6 +1575,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     }
     gpu_.barrier();
     stamp("moe.gateup");
+    tap(6, scratch_, off_["gu"] + uint64_t(E) * 2 * F * 4, 2 * F);
 
     Exl3QuantPush qd{R("gu"), addr(dw.suh), R("sel"), 0, R("a8"), F, 2 * F, Rec4k, 0};
     gpu_.dispatch(pipe_.at(q512), qd, E);
@@ -1566,6 +1599,7 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     }
     gpu_.barrier();
     stamp("moe.down");
+    tap(7, scratch_, off_["yd"] + uint64_t(E) * H * 4, H);
   } else if (gw.codec == sq::Codec::GGML) {
     // llama.cpp i-quant experts: unrotated activations with one scale per 32 values (Q8B records),
     // one shared record for gate/up.
@@ -1936,6 +1970,30 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   const uint64_t BA = batch_.address;
   auto R = [&](const char *n) { return BA + boff_[n]; };
   const std::string p = T4(i);
+  const auto tap = [&](uint32_t slot, const vk::Buffer &buf, uint64_t off, uint32_t n) {
+    if (!opt_.verifyDetail) return;
+    if (slot < 10 ? (i != 0 || c.fullAttention[0]) : attnIdx != 0) return;
+    const q4::Detail layout(c);
+    if (layout.width.at(slot) != n || off + uint64_t(Tn) * n * 4 > buf.size)
+      throw sq::Error("verify-detail: invalid tap extent");
+    for (uint32_t t = 0; t < Tn; ++t)
+      gpu_.copy(buf, off + uint64_t(t) * n * 4, io_,
+                verifyDetailOff_ + (t * layout.stride + layout.tap(slot)) * 4, uint64_t(n) * 4);
+    gpu_.barrier();
+  };
+
+  // SQ5: retain decode's four independent FP32 FMA chains. A single
+  // dispatch covers all tokens on Y, including the non-multiple-of-four router.
+  const bool sq5 = ck_.weight(p + (c.fullAttention[i] ? "attention.query" : "gdn.query")).dqBits == 5;
+  auto project = [&](uint64_t w, uint64_t y, uint32_t rows) {
+    if (sq5) {
+      Bf16Push g{w, R("cur"), y, H, rows};
+      gpu_.dispatch(pipe_["gemv_bf16"], g, (rows + 3) / 4, Tn);
+    } else {
+      Bf16BatchedPush g{w, R("cur"), y, 0ull, H, H, H, rows, rows};
+      gpu_.dispatch(pipe_.at("gemv_bf16_b" + std::to_string(Tn)), g, (rows + 3) / 4);
+    }
+  };
 
   const bool isPle = pleTable_ && std::find(c.pleLayers.begin(), c.pleLayers.end(), i) != c.pleLayers.end();
   if (isPle) {
@@ -1963,6 +2021,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   }
   qwen4_hc_mix(p + "hc_attn", true, R("xn"), Tn, R("cur"), R("hc_inj"), false, true, true);
   stamp("hc.attn");
+    tap(0, batch_, boff_["cur"], H);
 
   if (!c.fullAttention[i]) {
     const uint64_t gdnStride = uint64_t(c.linValueHeads) * 128 * 128 * 4 + 3 * 8192 * 4;
@@ -1974,15 +2033,18 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     const uint64_t qkvDst = specGdnQkv_.address + uint64_t(gdnIdx) * MaxVerify * C * 4;
     const uint64_t abDst = specGdnAb_.address + uint64_t(gdnIdx) * MaxVerify * 2 * c.linValueHeads * 4;
 
-    Bf16BatchedPush ab{addr(p + "gdn.a_projection"), R("cur"), abDst, 0ull, H, H, H, 2 * c.linValueHeads, 2 * c.linValueHeads};
-    gpu_.dispatch(pipe_.at("gemv_bf16_b" + std::to_string(Tn)), ab, (2 * c.linValueHeads + 3) / 4);
+    project(addr(p + "gdn.a_projection"), abDst, 2 * c.linValueHeads);
     qwen4_linear(p + "gdn.query", R("cur"), Tn, qkvDst, C, C, R("z"), c.linValueHeads * 128, false, true);
     gpu_.barrier();
     stamp("gdn.in");
+    tap(1, specGdnQkv_, qkvDst - specGdnQkv_.address, C);
+    tap(8, specGdnAb_, abDst - specGdnAb_.address, 2 * c.linValueHeads);
+    tap(9, batch_, boff_["z"], c.linValueHeads * 128);
 
     ConvBPush cv{qkvDst, addr(p + "gdn.convolution"), ringIn, R("conv"), ringOut, C, c.linKeyHeads, 128, Tn, C, c.eps};
     gpu_.dispatch(pipe_["gdn_conv_b"], cv, C / 128);
     gpu_.barrier();
+    tap(2, batch_, boff_["conv"], C);
     if (std::getenv("ENGINE_HC_STAMPS")) stamp("gdx.conv");
     RecSPush rc{R("conv"), abDst, addr(p + "gdn.a_log"), addr(p + "gdn.dt_bias"),
                 stIn, stOut, R("gated"), addr(p + "gdn.norm"), R("z"),
@@ -1998,12 +2060,16 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     }
     gpu_.barrier();
     stamp("gdn.core");
+    tap(3, batch_, boff_["gated"], c.linValueHeads * 128);
 
     qwen4_linear(p + "gdn.output", R("gated"), Tn, R("tmp"), H, 0, 0, 0, false, true);
     gpu_.barrier();
     stamp("gdn.out");
+    tap(4, batch_, boff_["tmp"], H);
   } else {
     qwen4_record_qsa_layer(p, attnIdx, R("cur"), Tn, pos0, R("tmp"), false, true, false);
+    tap(10, batch_, boff_["q"], c.heads * 256);
+    tap(11, batch_, boff_["attn_o"], c.heads * 256);
   }
 
   HcCombinePush hc1{R("res"), R("tmp"), 0, 0, 0, R("hc_inj"), addr(p + "hc_ffn.norm"), R("xn"), R("recd"), H, 0, Rec8k, c.eps};
@@ -2011,6 +2077,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   gpu_.barrier();
   qwen4_hc_mix(p + "hc_ffn", true, R("xn"), Tn, R("cur"), R("hc_inj"), false, true, true);
   stamp("hc.ffn");
+    tap(5, batch_, boff_["cur"], H);
 
   const sq::Weight &gw = ck_.weight(p + "moe.experts.0.gate");
   const sq::Weight &dw = ck_.weight(p + "moe.experts.0.down");
@@ -2023,8 +2090,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
 
   const bool isExl3Moe = (gw.codec == sq::Codec::EXL3);
   const bool isGgMoe = (gw.codec == sq::Codec::GGML);
-  Bf16BatchedPush rt{addr(p + "moe.router"), R("cur"), R("rlog"), 0ull, H, H, H, c.experts + 1, c.experts + 1};
-  gpu_.dispatch(pipe_.at("gemv_bf16_b" + std::to_string(Tn)), rt, (c.experts + 1 + 3) / 4);
+  project(addr(p + "moe.router"), R("rlog"), c.experts + 1);
   if (!isExl3Moe && !isGgMoe) {
     H512Push hr{R("cur"), addr(gw.signs), R("xrot"), H};
     gpu_.dispatch(pipe_["h512_rot"], hr, Tn);
@@ -2036,6 +2102,13 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
   TopkPush tk{R("rlog"), R("sel"), R("wts"), c.experts, E};
   gpu_.dispatch(pipe_["topk"], tk, Tn);
   gpu_.barrier();
+  if (opt_.verifyDetail) {
+    const q4::Detail layout(c);
+    for (uint32_t t = 0; t < Tn; ++t)
+      gpu_.copy(batch_, boff_["sel"] + uint64_t(t) * E * 4, io_,
+                verifyDetailOff_ + (t * layout.stride + layout.routes + i * E) * 4, E * 4);
+    gpu_.barrier();
+  }
   const uint32_t gxGu = isGgMoe ? (F / 4u / iqRep_) : isExl3Moe ? (F / 128u) : ((2 * F) / 4);
   const uint32_t gxDn = isExl3Moe ? (H / 128u) : isGgMoe ? (H / 8 / iqRep_) : (H / 8);
   GroupSmallPush gr{R("sel"), R("cnt"), R("off"), R("rtok"), R("rexp"), R("pos"), R("actExp"),
@@ -2107,6 +2180,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     }
     gpu_.barrier();
     stamp("moe.gateup");
+    tap(6, batch_, boff_["gus"], 2 * F);
 
     Exl3QuantPush qd{R("gu"), addr(dw.suh), R("rexp"), 0, R("rece"), F, 2 * F, Rec4k, 0};
     gpu_.dispatch(pipe_.at(q512), qd, Tn * E);
@@ -2128,6 +2202,7 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     }
     gpu_.barrier();
     stamp("moe.down");
+    tap(7, batch_, boff_["ys"], H);
   } else {
     QuantPush q1{R("xrot"), 0, addr(gw.inputScale), R("rexp"), scale_map(gw), R("rtok"),
                  R("rece"), H, H, 0, 0, Rec4k};
@@ -2228,6 +2303,17 @@ void Model::qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool bat
     qwen4_linear("text.output_head", cur, T, outLogits, c.vocab, 0, 0, 0, batchMode, verifyMode);
   }
   gpu_.barrier();
+  if (opt_.verifyDetail && !batchMode && outLogits == io_.address + ioLogitsOff_) {
+    const q4::Detail layout(c);
+    for (uint32_t t = 0; t < T; ++t) {
+      const uint64_t headOff = verifyDetailOff_ + (t * layout.stride + layout.head) * 4;
+      gpu_.copy(verifyMode ? batch_ : scratch_, om.at("cur") + uint64_t(t) * c.hidden * 4,
+                io_, headOff, uint64_t(c.hidden) * 4);
+      gpu_.copy(io_, ioLogitsOff_ + uint64_t(t) * c.vocab * 4,
+                io_, headOff + uint64_t(c.hidden) * 4, uint64_t(c.vocab) * 4);
+    }
+    gpu_.barrier();
+  }
   if (headLoraScale_ != 0) {
     if (T > MaxVerify) throw sq::Error("LoRA head batch exceeds MaxVerify");
     uint64_t dots = headLora_.address + (c.hidden + c.vocab) * sizeof(float);
@@ -2617,6 +2703,11 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
     normDone = (nextNormW != 0);
     if (c.fullAttention[i]) ++attnIdx;
     else ++gdnIdx;
+    if (opt_.verifyDetail) {
+      gpu_.barrier();
+      gpu_.copy(scratch_, off_["res"], io_, verifyDetailOff_ + uint64_t(i) * HCD * 4, uint64_t(HCD) * 4);
+      gpu_.barrier();
+    }
     if (opt_.trace)
       gpu_.copy(scratch_, off_["res"], io_, traceOff + uint64_t(i) * H * 4, H * 4);
     if (overlapPle && i == 0) {
@@ -2640,6 +2731,11 @@ std::vector<float> Model::qwen4_step(uint32_t token, int stopAfter) {
   gpu_.host_barrier();
   gpu_.submit_wait();
 
+  if (opt_.verifyDetail) {
+    verifyDetail_.resize(q4::Detail(c).stride);
+    std::memcpy(verifyDetail_.data(), static_cast<const char *>(io_.map) + verifyDetailOff_,
+                verifyDetail_.size() * sizeof(float));
+  }
   pleTokenRing_[0] = pleTokenRing_[1];
   pleTokenRing_[1] = int32_t(token);
   ++pos_;
@@ -3005,6 +3101,14 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
     if (i + 1 < c.layers && !nextIsPle) nextNormW = addr(T4(i + 1) + "hc_attn.norm");
     else if (i + 1 == c.layers) nextNormW = addr("text.hc_head.norm");
     qwen4_layer_verify(i, Tn, pos_, gdnIdx, attnIdx, normDone, nextNormW);
+    if (opt_.verifyDetail) {
+      gpu_.barrier();
+      const q4::Detail layout(c);
+      for (uint32_t t = 0; t < Tn; ++t)
+        gpu_.copy(batch_, boff_["res"] + uint64_t(t) * HCD * 4, io_,
+                  verifyDetailOff_ + (t * layout.stride + uint64_t(i) * HCD) * 4, uint64_t(HCD) * 4);
+      gpu_.barrier();
+    }
     normDone = (nextNormW != 0);
     if (c.fullAttention[i]) ++attnIdx;
     else ++gdnIdx;
@@ -3027,6 +3131,11 @@ void Model::qwen4_verify_forward(const std::vector<uint32_t> &tokens,
   gpu_.submit_wait();
   collect_timing();
 
+  if (opt_.verifyDetail) {
+    verifyDetail_.resize(q4::Detail(c).stride * Tn);
+    std::memcpy(verifyDetail_.data(), static_cast<const char *>(io_.map) + verifyDetailOff_,
+                verifyDetail_.size() * sizeof(float));
+  }
   lastVerifyT_ = Tn;
   outLogits.resize(Tn);
   const float *src = reinterpret_cast<const float *>(static_cast<const char *>(io_.map) + ioLogitsOff_);

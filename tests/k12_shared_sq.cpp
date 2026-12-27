@@ -11,15 +11,16 @@
 using namespace eng::q4;
 
 namespace {
-constexpr uint32_t T = 5, Rec = 4608;
+constexpr uint32_t T = 5;
+template<uint32_t Rec>
 struct Record {
   float scale;
   uint32_t count, col[32];
   float residual[32];
   uint8_t pad[248];
-  int8_t codes[4096];
+  int8_t codes[Rec - 512];
 };
-static_assert(sizeof(Record) == Rec && offsetof(Record, codes) == 512);
+static_assert(sizeof(Record<4608>) == 4608 && offsetof(Record<8704>, codes) == 512);
 
 void check(bool ok, const char *what) {
   if (!ok) throw std::runtime_error(what);
@@ -49,8 +50,9 @@ void selection() {
 
 uint16_t bf16(float x) { return uint16_t(std::bit_cast<uint32_t>(x) >> 16); }
 
-void projection(vk::Gpu &gpu, uint32_t bits, bool down) {
-  const uint32_t K = down ? 512 : 2048, rows = down ? 2048 : 1024;
+template<uint32_t Rec = 4608>
+void projection(vk::Gpu &gpu, uint32_t bits, bool down, uint32_t K, uint32_t rows, uint32_t split = 0) {
+  check(K + 512 <= Rec && split < rows, "projection dimensions");
   const uint32_t stride = down ? 2 * K : K, block = 4 * bits + 1;
   auto weights = gpu.alloc_host(rows * (K / 32) * block, "SQ");
   auto scales = gpu.alloc_host(rows * 2, "scales");
@@ -58,9 +60,10 @@ void projection(vk::Gpu &gpu, uint32_t bits, bool down) {
   auto input = gpu.alloc_host(T * stride * 4, "input");
   auto recs = gpu.alloc_host(T * Rec, "A8");
   auto output = gpu.alloc_host((T + 1) * rows * 4, "output");
+  auto z = gpu.alloc_host((T + 1) * (rows - split) * 4, "Z");
   auto w = static_cast<uint8_t *>(weights.map);
   auto x = static_cast<float *>(input.map);
-  auto a = static_cast<Record *>(recs.map);
+  auto a = static_cast<Record<Rec> *>(recs.map);
   auto y = static_cast<float *>(output.map);
   std::mt19937 rng(812);
   std::vector<int> coeff(rows * K);
@@ -97,7 +100,18 @@ void projection(vk::Gpu &gpu, uint32_t bits, bool down) {
       gpu.barrier();
     }
     GemvSqPush p{weights.address, rec, scales.address, output.address + t * rows * 4, 0, K, rows, Rec, rows};
-    shared_gemv(gpu, pipes, bits, n, p);
+    if (split && n > 1) {
+      // Batched query writes QKV and Z separately. Decode uses a contiguous row.
+      p.rowsPerExpert = p.outStride = split;
+      shared_gemv(gpu, pipes, bits, n, p);
+      p.w += uint64_t(split) * (K / 32) * block;
+      p.scaleOut += split * 2;
+      p.out = z.address;
+      p.rowsPerExpert = p.outStride = rows - split;
+      shared_gemv(gpu, pipes, bits, n, p);
+    } else {
+      shared_gemv(gpu, pipes, bits, n, p);
+    }
     gpu.host_barrier();
     gpu.submit_wait();
   };
@@ -108,7 +122,7 @@ void projection(vk::Gpu &gpu, uint32_t bits, bool down) {
     a[t] = {};
     a[t].scale = (t + 1) / 128.f;
     for (uint32_t i = 0; i < K; ++i) a[t].codes[i] = int(rng() % 255) - 127;
-    a[t].count = t * 3;
+    a[t].count = t * 8;
     for (uint32_t j = 0; j < a[t].count; ++j) {
       uint32_t c = a[t].col[j] = (j + 1) * K / a[t].count - 1;
       a[t].codes[c] = 0;
@@ -123,11 +137,25 @@ void projection(vk::Gpu &gpu, uint32_t bits, bool down) {
       ref[t * rows + r] = sum * scale(r);
     }
   }
+  std::vector<Record<Rec>> single(T);
   auto verify = [&](bool rotate) {
     for (uint32_t n = 2; n <= T; ++n) {
       if (rotate) std::memset(a, 0, T * Rec);
       std::fill_n(y, (T + 1) * rows, -99999.f);
+      auto zy = static_cast<float *>(z.map);
+      std::fill_n(zy, (T + 1) * (rows - split), -99999.f);
       run(0, n, rotate);
+      if (rotate) check(!std::memcmp(a, single.data(), n * Rec), "A8 header, outliers or codes");
+      if (split) {
+        for (uint32_t j = n * split; j < (T + 1) * rows; ++j)
+          check(y[j] == -99999.f, "QKV overrun");
+        for (uint32_t j = n * (rows - split); j < (T + 1) * (rows - split); ++j)
+          check(zy[j] == -99999.f, "Z overrun");
+        for (uint32_t j = n; j-- > 0;) {
+          std::memmove(y + j * rows, y + j * split, split * 4);
+          std::memcpy(y + j * rows + split, zy + j * (rows - split), (rows - split) * 4);
+        }
+      }
       for (uint32_t i = 0; i < n * rows; ++i) {
         if (std::bit_cast<uint32_t>(y[i]) != std::bit_cast<uint32_t>(ref[i])) {
           std::fprintf(stderr, "SQ%u K=%u T=%u rotated=%d token=%u row=%u actual=%a expected=%a\n",
@@ -146,14 +174,22 @@ void projection(vk::Gpu &gpu, uint32_t bits, bool down) {
     static_cast<uint16_t *>(signs.map)[i] = bf16(i % 3 ? 1.f : -1.f);
   // A signed impulse has a known Walsh pattern, also after SwiGLU with a
   // positive gate. Include a dense row to check nontrivial activation scales.
+  std::memset(a, 0, T * Rec);
   for (uint32_t t = 0; t < T; ++t) {
     uint32_t pos = (t * 549 + 3) % K;
     for (uint32_t i = 0; i < K; ++i) {
       float v = t == T - 1 ? (int(rng() % 201) - 100) / 64.f : float(i == pos);
+      if (split && t == 3 && i < 512) v += i % 3 ? 1.f : -1.f;
       x[t * stride + i] = down ? float(t + 1) : v;
       if (down) x[t * stride + K + i] = v;
     }
     run(t, 1, true);
+    single[t] = a[t];
+    if (split && t == 3) {
+      check(a[t].count == 1 && a[t].col[0] == 0 && a[t].codes[0] == 0 &&
+            a[t].residual[0] > 22.f, "rotated sparse record");
+      continue;
+    }
     if (t == T - 1) continue;
     check(a[t].count == 0 && a[t].scale > 0, "impulse A8 header");
     for (uint32_t i = 0; i < K; ++i) {
@@ -166,15 +202,22 @@ void projection(vk::Gpu &gpu, uint32_t bits, bool down) {
     ref[i] = y[i];
   }
   verify(true);
-  for (auto buf : {&output, &recs, &input, &signs, &scales, &weights}) gpu.free(*buf);
-  std::printf("SQ%u %s CPU and Vulkan T=2..5 OK\n", bits, down ? "down" : "gate/up");
+  for (auto buf : {&z, &output, &recs, &input, &signs, &scales, &weights}) gpu.free(*buf);
+  std::printf("SQ%u K=%u N=%u split=%u CPU and Vulkan T=2..5 OK\n", bits, K, rows, split);
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   selection();
   vk::Gpu gpu;
   std::printf("Device %s\n", gpu.info().name.c_str());
+  if (argc == 2 && std::string(argv[1]) == "--dense") {
+    projection(gpu, 5, false, 2048, 12288, 8192);
+    projection(gpu, 5, false, 2048, 9216);
+    projection(gpu, 5, false, 4096, 2048);
+    projection<8704>(gpu, 5, false, 8192, 128);
+    return 0;
+  }
   for (uint32_t bits : {4u, 5u})
-    for (bool down : {false, true}) projection(gpu, bits, down);
+    for (bool down : {false, true}) projection(gpu, bits, down, down ? 512 : 2048, down ? 2048 : 1024);
 }

@@ -25,6 +25,7 @@ struct Options {
   uint32_t capacity = 204800; // KV positions (200K sparse paged by default)
   bool verbose = false;
   bool timing = false; // per-stage GPU timestamps
+  bool verifyDetail = false; // opt-in Qwen4 verification readback
   bool trace = false;  // keep the residual after every layer (last_trace)
   bool a4 = false;     // prefill SHI4 projections with A4 activations (3-product profile)
   bool a4hsa = false;  // ... on native INT4 WMMA through HSA (experimental, see README)
@@ -135,6 +136,7 @@ public:
   // GPU time of the last step in ms, by stage, when Options::timing is set.
   std::map<std::string, double> last_timing() const { return timing_; }
   std::map<std::string, double> dspark_timing() const;
+  const std::vector<float> &verify_detail() const { return verifyDetail_; }
   const std::vector<float> &last_trace() const { return trace_; }
 
 private:
@@ -323,7 +325,8 @@ private:
   uint32_t pos_ = 0;
   std::vector<std::string> stamps_;
   std::map<std::string, double> timing_;
-  std::vector<float> trace_;
+  uint64_t verifyDetailOff_ = 0;
+  std::vector<float> trace_, verifyDetail_;
   std::vector<float> lastLogits_;
   void emit_prefill_progress(uint32_t chunkStart, uint32_t chunkLen, uint32_t total,
                              uint32_t stepDone, uint32_t stepTotal) const {
