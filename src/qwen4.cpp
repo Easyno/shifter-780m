@@ -3047,6 +3047,8 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
   }
 
   gpu_.begin();
+  const bool timeReplay = keep < lastVerifyT_ && std::getenv("ENGINE_MTP_PROFILE");
+  if (timeReplay) gpu_.write_ts(0);
   if (keep == lastVerifyT_) {
     // Full accept: zero-copy swap of state_ and specState_ (covers all 30 GDN states + PLE conv ring!)
     std::swap(state_, specState_);
@@ -3091,6 +3093,8 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
     gpu_.barrier();
   }
 
+  if (timeReplay) gpu_.write_ts(1);
+
   // Refresh MTP KV for accepted tokens
   if (nMtp > 0) {
     gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(nMtp) * H * 4);
@@ -3120,6 +3124,7 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
   // Update mtp_last_h to specHiddens_[keep - 1]
   gpu_.copy(specHiddens_, uint64_t(keep - 1) * HCD * 4, scratch_, off_["mtp_last_h"], uint64_t(HCD) * 4);
   gpu_.submit_wait();
+  if (timeReplay) rollbackGpuMs_ = gpu_.read_ts(2)[1] / 1e6;
 
   for (uint32_t k = 0; k < keep; ++k) {
     pleTokenRing_[0] = pleTokenRing_[1];
