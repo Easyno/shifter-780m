@@ -93,6 +93,22 @@ def lora_fingerprint(path, scale):
     return h.hexdigest()
 
 
+def k12_cache_fingerprint(base, spec_k, mtp_vocab, mtp_file):
+    """Partition optional K12 pins by compute and proposal settings."""
+    config = [base, spec_k, mtp_vocab, os.getenv("ENGINE_DENSE_SQ"), os.getenv("ENGINE_KV_Q8")]
+    h = hashlib.sha256(json.dumps(config).encode())
+    for path in (mtp_file, os.getenv("ENGINE_MTP_VOCAB_FILE")):
+        if path and spec_k:
+            digest = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    digest.update(chunk)
+            h.update(digest.digest())
+        else:
+            h.update(bytes(32))
+    return h.hexdigest()[:32]
+
+
 def prefix_key(model_fp, tokens):
     h = hashlib.sha256()
     h.update(f"{model_fp}:{len(tokens)}:".encode())
@@ -177,6 +193,12 @@ class Engine:
         if lora:
             self.lora_fp = lora_fingerprint(lora, lora_scale)
             self.model_fp = hashlib.sha256(f"{self.model_fp}:{self.lora_fp}".encode()).hexdigest()[:32]
+        self.pin_limit = int(os.getenv("ENGINE_K12_PIN_TOKENS", "0"))
+        if self.pin_limit:
+            if not PIN_MIN_TOKENS <= self.pin_limit <= PIN_MAX_TOKENS:
+                raise ValueError("ENGINE_K12_PIN_TOKENS outside system pin limits")
+            self.pin_config = (self.model_fp, spec_k, mtp_vocab, mtp_file)
+            self.model_fp = self.model_fp_before_kv = k12_cache_fingerprint(*self.pin_config)
         self.cache_dir = cache_dir or ""
         self.tokens = []      # sequence the engine state has consumed
         self.active = {}      # slot -> tokens strictly along the current valid KV prefix
@@ -229,6 +251,8 @@ class Engine:
             hello = self.read()
             if self.lora and lora_fingerprint(self.lora, self.lora_scale) != self.lora_fp:
                 raise WorkerFailure("LoRA changed on disk; restart the server to refresh cache identity")
+            if self.pin_limit and k12_cache_fingerprint(*self.pin_config) != self.model_fp_before_kv:
+                raise WorkerFailure("K12 pin settings changed on disk, restart the server")
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
             self.kv_pos_bytes = int(hello.get("kv_pos_bytes", 0))
@@ -636,6 +660,8 @@ class Engine:
         for updated, key, toks, kv_path, meta_path in candidates:
             self.disk_pins[key] = {"tokens": toks, "kv_path": kv_path,
                                    "meta_path": meta_path, "updated": updated}
+        if self.pin_limit:
+            return  # Defer KV allocations until a matching prefix is requested.
         for _, key, toks, kv_path, _ in candidates[:PIN_SLOTS]:
             slot = self._choose_pin_slot()
             t0 = time.time()
@@ -922,6 +948,11 @@ class Engine:
         def crosses_image(pos):
             return any(im["offset"] < pos < im["offset"] + im["n_vis"] for im in (images or ()))
 
+        # A variable tail (date, tool metadata) can invalidate an otherwise
+        # stable system prefix. Never extend the original eligible text span.
+        if (self.pin_limit and not images and sys_split and
+                PIN_MIN_TOKENS <= sys_split <= PIN_MAX_TOKENS and sys_split < len(prompt)):
+            sys_split = min(self.pin_limit, sys_split)
         checkpoints = {}
         if sys_split and done < sys_split < len(prompt) and not crosses_image(sys_split):
             if PIN_MIN_TOKENS <= sys_split <= PIN_MAX_TOKENS:
