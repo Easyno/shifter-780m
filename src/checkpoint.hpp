@@ -47,7 +47,7 @@ struct Weight {
   std::vector<Segment> segments;
   bool rotated = false; // signs -> normalized Hadamard -> input scale
   uint32_t hadamardBlock = 0;
-  // Optional decode-only copy (ENGINE_DENSE_SQ=4|5): H512-rotated SQ{4,5}-G8A1S1 rows.
+  // Optional decode/verify copy (ENGINE_DENSE_SQ=4|5): H512-rotated SQ{4,5}-G8A1S1 rows.
   std::string dq, dqScale, dqSigns;
   uint32_t dqBits = 0;
 };

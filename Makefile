@@ -140,3 +140,10 @@ $(BUILD)/bench_moe: hip/bench_moe.cpp $(BUILD)/hsa_rt.o $(BUILD)/hip/a4.hsaco $(
 	$(CXX) $(CXXFLAGS) hip/bench_moe.cpp $(BUILD)/hsa_rt.o -o $@ $(HSA_LINK)
 
 hip: $(BUILD)/bench_gemm $(BUILD)/test_fit $(BUILD)/make_shi4 $(BUILD)/test_a4 $(BUILD)/bench_moe
+
+.PHONY: test-k12-shared-sq
+$(BUILD)/k12_shared_sq: tests/k12_shared_sq.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@
+
+test-k12-shared-sq: $(BUILD)/k12_shared_sq $(BUILD)/spv/.stamp
+	$<
