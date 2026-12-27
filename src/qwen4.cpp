@@ -2807,21 +2807,25 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       pleUploaded = true;
     }
 
-    // 2. Upload embeddings once + replicate across HC=4 streams in 1 dispatch!
+    // io_ is host coherent. The token slot is immutable until this chunk's
+    // final submit_wait. PLE gathers write only the two separate PLE slots.
+    const char *direct = std::getenv("ENGINE_Q4_DIRECT_EMBED");
+    const bool mapped = direct && std::strcmp(direct, "1") == 0;
+    const uint64_t emb = mapped ? io_.address + ioEmbedOff_ : BA + boff_["mtp_emb"];
     gpu_.begin();
     stamps_.clear();
     stamp("start");
-    gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(Tn) * H * 4);
+    if (!mapped) gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(Tn) * H * 4);
     if (usePle && pleUploaded)
       gpu_.copy(io_, pleSlotOff[slot], batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
-    gpu_.barrier();
-    HcReplicatePush rp{BA + boff_["mtp_emb"], BA + boff_["res"], H, 0u};
+    if (!mapped || (usePle && pleUploaded)) gpu_.barrier();
+    HcReplicatePush rp{emb, BA + boff_["res"], H, 0u};
     gpu_.dispatch(pipe_["q4_hc_replicate"], rp, Tn);
     gpu_.barrier();
 
     // If pos0 > 0 and MTP enabled, refresh MTP KV for token 0 using previous chunk's mtp_last_h
     if (mtpEnabled_ && pos0 > 0) {
-      qwen4_mtp_kv(BA + boff_["mtp_emb"], scratch_.address + off_["mtp_last_h"], 1, pos0 - 1, false, false);
+      qwen4_mtp_kv(emb, scratch_.address + off_["mtp_last_h"], 1, pos0 - 1, false, false);
       // Restore batch res[0] (qwen4_mtp_kv with T=1 used scratch_["res"], not batch_["res"]!)
     }
 
@@ -2880,7 +2884,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
           stamps_.clear();
           stamp("start");
         }
-        qwen4_mtp_kv(BA + boff_["mtp_emb"] + uint64_t(H) * 4, BA + boff_["res"],
+        qwen4_mtp_kv(emb + uint64_t(H) * 4, BA + boff_["res"],
                      Tn - 1, pos0, true, false);
         stamp("mtp.kv");
       }
@@ -3047,6 +3051,8 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
   }
 
   gpu_.begin();
+  const bool timeReplay = keep < lastVerifyT_ && std::getenv("ENGINE_MTP_PROFILE");
+  if (timeReplay) gpu_.write_ts(0);
   if (keep == lastVerifyT_) {
     // Full accept: zero-copy swap of state_ and specState_ (covers all 30 GDN states + PLE conv ring!)
     std::swap(state_, specState_);
@@ -3091,6 +3097,8 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
     gpu_.barrier();
   }
 
+  if (timeReplay) gpu_.write_ts(1);
+
   // Refresh MTP KV for accepted tokens
   if (nMtp > 0) {
     gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(nMtp) * H * 4);
@@ -3120,6 +3128,7 @@ void Model::qwen4_verify_commit(const std::vector<uint32_t> &tokens, uint32_t ke
   // Update mtp_last_h to specHiddens_[keep - 1]
   gpu_.copy(specHiddens_, uint64_t(keep - 1) * HCD * 4, scratch_, off_["mtp_last_h"], uint64_t(HCD) * 4);
   gpu_.submit_wait();
+  if (timeReplay) rollbackGpuMs_ = gpu_.read_ts(2)[1] / 1e6;
 
   for (uint32_t k = 0; k < keep; ++k) {
     pleTokenRing_[0] = pleTokenRing_[1];

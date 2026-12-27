@@ -107,6 +107,7 @@ public:
   // snapshots GDN state, runs all tokens in one GPU submission, returns all T
   // full-vocab logit vectors without advancing pos_. Follow with verify_commit.
   static constexpr uint32_t MaxVerify = 8;
+  double rollback_gpu_ms() const { return rollbackGpuMs_; }
   uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
@@ -288,6 +289,7 @@ private:
   // GGML output head through gemm_iq: zeros (tile list / offsets) and per-T record counts (cnt[0] = T).
   vk::Buffer ggHeadZero_, ggHeadCnt_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
+  double rollbackGpuMs_ = 0;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;

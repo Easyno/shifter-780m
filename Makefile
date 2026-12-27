@@ -73,6 +73,20 @@ $(BUILD)/bench_gemm_vk: bench/bench_gemm_vk.cpp $(BUILD)/vk.o
 $(BUILD)/bench_moe_vk: bench/bench_moe_vk.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
+.PHONY: test-k12-uma
+$(BUILD)/k12_uma: tests/k12_uma.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@
+
+test-k12-uma: $(BUILD)/k12_uma $(BUILD)/spv/.stamp
+	$<
+
+.PHONY: test-k12-sampling
+$(BUILD)/k12_sampling: tests/k12_sampling.cpp $(BUILD)/sampler.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -o $@
+
+test-k12-sampling: $(BUILD)/k12_sampling
+	$<
+
 .PHONY: test-lora test-lora-vulkan
 $(BUILD)/lora_test: tests/lora_test.cpp $(BUILD)/qwen4_lora.o $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@

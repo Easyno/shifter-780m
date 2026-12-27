@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -104,6 +105,14 @@ static void reply(const json &j) {
 }
 
 int serve_stdio(Model &m) {
+  // Opt-in wall times for the local benchmark. Commit includes KV refresh and
+  // state replay on partial acceptance, so report the two cases separately.
+  const bool profile = std::getenv("ENGINE_MTP_PROFILE") != nullptr;
+  using Clock = std::chrono::steady_clock;
+  auto tick = [&] { return profile ? Clock::now() : Clock::time_point{}; };
+  auto elapsedMs = [&](Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(tick() - start).count();
+  };
   std::string line;
   std::mt19937_64 rng(0x5eed);
   SampleParams sp;
@@ -137,7 +146,10 @@ int serve_stdio(Model &m) {
     try {
       json r = json::parse(line);
       std::string op = r.value("op", "");
-      if (op == "info") {
+      if (profile && op == "mtp_profile") {
+        reply({{"max_k", m.max_verify() - 1}, {"shortlist", m.mtp_shortlist().size()},
+               {"confidence", spec_conf_thresholds()}});
+      } else if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
                {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
@@ -355,6 +367,7 @@ int serve_stdio(Model &m) {
           continue;
         }
 
+        auto startDraft = tick();
         // Draft up to K tokens with MTP (lossless cumulative-confidence early-exit).
         std::vector<uint32_t> batch{tok0};
         batch.reserve(1 + K);
@@ -432,22 +445,32 @@ int serve_stdio(Model &m) {
           }
         }
         const uint32_t drafted = uint32_t(batch.size() - 1);
+        double draftMs = elapsedMs(startDraft);
         if (drafted == 0) {
           m.step(tok0);
           gst = stAfter[0];
-          reply({{"toks", {tok0}}, {"consumed", {true}},
-                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+          json result{{"toks", {tok0}}, {"consumed", {true}},
+                      {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}};
+          if (profile) result["draft_ms"] = draftMs;
+          reply(result);
           continue;
         }
 
         // Verify all tokens in one GPU submission.
         std::vector<std::vector<float>> tlogits;
+        auto startVerify = tick();
         m.verify_forward(batch, tlogits);
+        double verifyMs = elapsedMs(startVerify), commitMs = 0;
 
         std::vector<uint32_t> outToks{tok0};
         std::vector<bool> outConsumed{true};
         uint32_t keep = 1, accepted = 0;
         bool done = false;
+        auto commit = [&] {
+          auto start = tick();
+          m.verify_commit(batch, keep, tlogits[keep - 1], true);
+          commitMs = elapsedMs(start);
+        };
 
         for (uint32_t d = 0; d < drafted; ++d) {
           // The target distribution under the grammar at this point: a refused draft is rejected and the
@@ -461,7 +484,7 @@ int serve_stdio(Model &m) {
           uint32_t emit = ok ? batch[d + 1] : corr;
           seen.insert(emit);
           if (stop.count(emit)) {
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            commit();
             outToks.push_back(emit);
             outConsumed.push_back(false);
             done = true;
@@ -474,7 +497,7 @@ int serve_stdio(Model &m) {
             outConsumed.push_back(true);
           } else {
             m.ple_prefetch_after_commit(batch, keep, emit);
-            m.verify_commit(batch, keep, tlogits[keep - 1], true);
+            commit();
             pendingTok = emit;
             done = true;
             break;
@@ -484,7 +507,7 @@ int serve_stdio(Model &m) {
           auto allowB = allowAt(stAfter[keep - 1]);
           uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen, ptr(allowB)); // before the commit (no rng use there)
           m.ple_prefetch_after_commit(batch, keep, bonus);
-          m.verify_commit(batch, keep, tlogits[keep - 1], true);
+          commit();
           seen.insert(bonus);
           if (stop.count(bonus) && outToks.size() < maxNew) {
             outToks.push_back(bonus);
@@ -494,8 +517,15 @@ int serve_stdio(Model &m) {
           }
         }
         gst = stAfter[keep - 1];   // the committed tokens: tok0 and the accepted drafts
-        reply({{"toks", outToks}, {"consumed", outConsumed},
-               {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted}});
+        json result{{"toks", outToks}, {"consumed", outConsumed},
+                    {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted}};
+        if (profile) {
+          result["draft_ms"] = draftMs;
+          result["verify_ms"] = verifyMs;
+          if (keep < batch.size()) result["rollback_gpu_ms"] = m.rollback_gpu_ms();
+          result[keep < batch.size() ? "rollback_commit_ms" : "full_commit_ms"] = commitMs;
+        }
+        reply(result);
       } else {
         reply({{"error", "unknown op " + op}});
       }
