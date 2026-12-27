@@ -155,3 +155,12 @@ $(BUILD)/k12_parity: tests/k12_parity.cpp $(BUILD)/vk.o
 test-k12-parity: $(BUILD)/k12_parity $(BUILD)/k12_shared_sq $(BUILD)/spv/.stamp
 	$(BUILD)/k12_shared_sq --dense
 	$(BUILD)/k12_parity
+
+.PHONY: test-k12-ko3
+$(BUILD)/k12_mtp_trace: tests/k12_mtp_trace.cpp $(SRC)/mtp_trace.hpp $(SRC)/qwen4_detail.hpp $(SRC)/checkpoint.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(SRC) -Ithird_party $< -o $@
+
+test-k12-ko3: $(BUILD)/k12_mtp_trace
+	$<
+	.venv/bin/python -m unittest discover -s tests -p test_k12_ko3.py

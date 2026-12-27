@@ -33,7 +33,7 @@ int main(int argc, char **argv) try {
   bool checkDecode = false, checkMtp = false, checkVerify = false, verifyDetail = false;
   std::string model, spv, logitsFile, hiddenFile, traceFile, probeW, probeIn, probeOut;
   uint32_t probeE = 0;
-  bool serve = false, prefillMode = false;
+  bool serve = false, traceMtp = false, prefillMode = false;
   std::string pplFile;
   uint32_t pplCtx = 512;
   int pplChunks = 0;
@@ -58,6 +58,7 @@ int main(int argc, char **argv) try {
     else if (a == "--hidden") { hiddenLayer = std::stoi(next()); hiddenFile = next(); }
     else if (a == "--probe") { probeW = next(); probeE = uint32_t(std::stoul(next())); probeIn = next(); probeOut = next(); }
     else if (a == "--layers") { layersIn = next(); layersOut = next(); }
+    else if (a == "--mtp-trace") traceMtp = true;
     else if (a == "--serve") serve = true;
     else if (a == "--ppl") pplFile = next();
     else if (a == "--ppl-ctx") pplCtx = uint32_t(std::stoul(next()));
@@ -100,7 +101,9 @@ int main(int argc, char **argv) try {
     else if (a == "--check-verify") { checkVerify = true; o.mtp = true; }
     else throw std::runtime_error("unknown argument " + a);
   }
-  if (verifyDetail && !checkVerify) throw std::runtime_error("--verify-detail requires --check-verify");
+  if (traceMtp && !serve) throw std::runtime_error("--mtp-trace requires --serve");
+  if (verifyDetail && !checkVerify && !traceMtp)
+    throw std::runtime_error("--verify-detail requires --check-verify or --serve --mtp-trace");
   if (o.lora.empty() && o.loraScale != 1)
     throw std::runtime_error("--lora-scale requires --lora");
   if (!layersIn.empty()) {
@@ -220,7 +223,7 @@ int main(int argc, char **argv) try {
   if (serve) {
     if (spv.empty()) spv = (std::filesystem::path(argv[0]).parent_path() / "spv").string();
     eng::Model sm(model, spv, o);
-    return eng::serve_stdio(sm);
+    return eng::serve_stdio(sm, traceMtp);
   }
   if (model.empty() || ids.empty())
     throw std::runtime_error("usage: engine --model M.gguf --ids a,b,c [--gen N]");

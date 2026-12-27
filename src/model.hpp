@@ -136,6 +136,7 @@ public:
   // GPU time of the last step in ms, by stage, when Options::timing is set.
   std::map<std::string, double> last_timing() const { return timing_; }
   std::map<std::string, double> dspark_timing() const;
+  std::map<std::string, uint64_t> mtp_trace_state();
   const std::vector<float> &verify_detail() const { return verifyDetail_; }
   const std::vector<float> &last_trace() const { return trace_; }
 
