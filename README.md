@@ -46,6 +46,9 @@ Zen 4 laptops and mini-PCs with a Radeon 780M iGPU and unified DDR5 memory can c
 
 ## Quick Start
 
+For an optional Qwen4 EXL3 Korean language adapter, see [rank-1 lm_head LoRA](docs/qwen4-lora.md).
+Both `serve.py` and `build/engine` accept `--lora PATH --lora-scale 1`. Omit both for the original model.
+
 ### 1. Prerequisites and build
 
 You need a Linux system with Mesa RADV (`libvulkan`), a C++20 compiler (`g++`), `glslc` (from `shaderc`), and Python 3.10+ with [`uv`](https://docs.astral.sh/uv/).

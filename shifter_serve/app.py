@@ -37,6 +37,8 @@ def main():
                     help="Optional DSpark drafter GGUF (e.g. models/inkling2/Inkling-2-Mini-DSpark.gguf)")
     ap.add_argument("--engram", default="",
                     help="Optional PLE engram GGUF for Qwen4 (auto-detected next to --model if omitted)")
+    ap.add_argument("--lora", default="", help="Rank-1 lm_head PEFT directory for Qwen4 EXL3")
+    ap.add_argument("--lora-scale", type=float, default=1.0, help="Multiplier for PEFT alpha/r")
     ap.add_argument("--mmproj", default="",
                     help="Optional vision mmproj GGUF for Qwen4 (auto-detected next to --model; pass 'none' to disable)")
     ap.add_argument("--image-max-tokens", type=int, default=DEFAULT_IMAGE_MAX_TOKENS,

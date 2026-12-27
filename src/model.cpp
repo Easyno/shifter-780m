@@ -65,6 +65,8 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
   const auto &c = ck_.config();
   isInkling_ = (c.modelType == "inkling2_loop_text");
   isQwen4_ = (c.modelType == "qwen4_moe_text");
+  if (!opt_.lora.empty() && (!isQwen4_ || !ck_.is_exl3() || c.layers != 40 || c.vocab != 248320))
+    throw sq::Error("--lora requires Qwen4-35B-A3B EXL3");
   if (isInkling_) {
     if (opt_.draft.empty() && (opt_.mtp || opt_.specK > 0)) {
       auto cand = gguf.parent_path() / "Inkling-2-Mini-DSpark.gguf";
@@ -262,6 +264,7 @@ Model::Model(const std::filesystem::path &gguf, const std::filesystem::path &spv
 }
 
 Model::~Model() {
+  gpu_.free(headLora_);
   for (auto &sn : snapshots_) {
     gpu_.free(sn.state);
     gpu_.free(sn.kv);

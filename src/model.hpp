@@ -37,6 +37,8 @@ struct Options {
   bool mtpVocabSet = false;
   std::filesystem::path draft;  // optional DSpark draft GGUF for Inkling-2-Mini
   std::filesystem::path engram; // optional PLE engram GGUF for Qwen4-35B-A3B
+  std::filesystem::path lora;
+  float loraScale = 1.0f;
   std::filesystem::path mmproj; // optional vision mmproj GGUF for Qwen4-35B-A3B
   std::filesystem::path mtpFile; // optional standalone MTP safetensors override (e.g. mtp4.safetensors)
 };
@@ -279,6 +281,8 @@ private:
 #endif
   std::map<std::string, vk::Buffer> scaleMaps_; // expert -> input-scale row
   std::set<std::string> unitInScale_;           // weights verified to have unit inputScale & unrotated
+  vk::Buffer headLora_;
+  float headLoraScale_ = 0;
   vk::Buffer scratch_, state_, kv_, io_, batch_;
   vk::Buffer mtpShortlist_, mtpHeadCore_, mtpHeadScale_, mtpArgmaxBuf_;
   // GGML output head through gemm_iq: zeros (tile list / offsets) and per-T record counts (cnt[0] = T).

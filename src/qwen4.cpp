@@ -2,6 +2,7 @@
 // SSD-backed PLE n-gram embeddings + built-in QSA/HC MTP) on Vulkan.
 #include "model.hpp"
 #include "ggml_ref.hpp"
+#include "qwen4_lora.hpp"
 
 #include <algorithm>
 #include <array>
@@ -179,6 +180,17 @@ void Model::qwen4_init(const std::filesystem::path &spv) {
   auto mk = [&](const char *name, uint32_t push, std::vector<uint32_t> spec = {}) {
     return gpu_.pipeline(spv / (std::string(name) + ".spv"), push, std::move(spec));
   };
+  if (!opt_.lora.empty()) {
+    auto adapter = load_head_lora(opt_.lora, modelPath_, opt_.loraScale);
+    headLoraScale_ = adapter.scale;
+    if (headLoraScale_ != 0) {
+      pipe_["lora_dot"] = mk("qwen4_lora", sizeof(HeadLoraPush), {0u});
+      pipe_["lora_add"] = mk("qwen4_lora", sizeof(HeadLoraPush), {1u});
+      size_t bytes = adapter.weights.size() * sizeof(float);
+      headLora_ = gpu_.alloc(bytes + MaxVerify * sizeof(float), "lm_head LoRA");
+      gpu_.upload(headLora_, 0, adapter.weights.data(), bytes);
+    }
+  }
   // Pipelines built from cooperative-matrix/WMMA shaders (RDNA3 only).
   const bool hasCoop = gpu_.info().cooperativeMatrix;
   if (const char *e = std::getenv("ENGINE_KV_Q8"); e && *e && std::string(e) != "0") {
@@ -2202,6 +2214,12 @@ void Model::qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool bat
     qwen4_linear("text.output_head", cur, T, outLogits, c.vocab, 0, 0, 0, batchMode, verifyMode);
   }
   gpu_.barrier();
+  if (headLoraScale_ != 0) {
+    if (T > MaxVerify) throw sq::Error("LoRA head batch exceeds MaxVerify");
+    uint64_t dots = headLora_.address + (c.hidden + c.vocab) * sizeof(float);
+    apply_head_lora(gpu_, pipe_.at("lora_dot"), pipe_.at("lora_add"),
+                    {cur, headLora_.address, dots, outLogits, c.vocab, headLoraScale_}, T);
+  }
 }
 
 void Model::qwen4_mtp_kv(uint64_t embAddr, uint64_t hidAddr, uint32_t T, uint32_t mtpPos0,
