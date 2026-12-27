@@ -1,10 +1,28 @@
 // Verify the existing HC shader reads coherent mapped input exactly like a staged copy.
 #include "vk.hpp"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 int main() {
+  setenv("ENGINE_LAZY_STAGING", "1", 1);
   vk::Gpu gpu;
+  auto host = gpu.alloc_host(4096, "host");
+  std::vector<unsigned> values(1024, 42), resultHost(1024);
+  gpu.upload_stage(host, 0, values.data(), 4096);
+  gpu.download(host, 0, resultHost.data(), 4096);
+  if (values != resultHost || gpu.allocated() != 4096)
+    throw vk::Error("unexpected staging allocation");
+  // Force the transfer fallback even on a device exposing only mapped buffers.
+  auto transfer = host;
+  transfer.map = nullptr;
+  values[512] = 37;
+  gpu.upload_stage(transfer, 0, values.data(), 4096);
+  gpu.upload_flush();
+  gpu.download(transfer, 0, resultHost.data(), 4096);
+  if (values != resultHost || gpu.allocated() != 4096 + (64u << 20))
+    throw vk::Error("staged copy mismatch");
+  gpu.free(host);
   struct Push { uint64_t src, dst; uint32_t hidden, pad; };
   auto pipeline = gpu.pipeline("build/spv/qwen4_hc_replicate.spv", sizeof(Push));
   constexpr uint32_t H = 2048, offset = 4096;
