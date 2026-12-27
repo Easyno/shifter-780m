@@ -2807,21 +2807,25 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       pleUploaded = true;
     }
 
-    // 2. Upload embeddings once + replicate across HC=4 streams in 1 dispatch!
+    // io_ is host coherent. The token slot is immutable until this chunk's
+    // final submit_wait. PLE gathers write only the two separate PLE slots.
+    const char *direct = std::getenv("ENGINE_Q4_DIRECT_EMBED");
+    const bool mapped = direct && std::strcmp(direct, "1") == 0;
+    const uint64_t emb = mapped ? io_.address + ioEmbedOff_ : BA + boff_["mtp_emb"];
     gpu_.begin();
     stamps_.clear();
     stamp("start");
-    gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(Tn) * H * 4);
+    if (!mapped) gpu_.copy(io_, ioEmbedOff_, batch_, boff_["mtp_emb"], uint64_t(Tn) * H * 4);
     if (usePle && pleUploaded)
       gpu_.copy(io_, pleSlotOff[slot], batch_, boff_["ple_emb"], uint64_t(Tn) * H * 4);
-    gpu_.barrier();
-    HcReplicatePush rp{BA + boff_["mtp_emb"], BA + boff_["res"], H, 0u};
+    if (!mapped || (usePle && pleUploaded)) gpu_.barrier();
+    HcReplicatePush rp{emb, BA + boff_["res"], H, 0u};
     gpu_.dispatch(pipe_["q4_hc_replicate"], rp, Tn);
     gpu_.barrier();
 
     // If pos0 > 0 and MTP enabled, refresh MTP KV for token 0 using previous chunk's mtp_last_h
     if (mtpEnabled_ && pos0 > 0) {
-      qwen4_mtp_kv(BA + boff_["mtp_emb"], scratch_.address + off_["mtp_last_h"], 1, pos0 - 1, false, false);
+      qwen4_mtp_kv(emb, scratch_.address + off_["mtp_last_h"], 1, pos0 - 1, false, false);
       // Restore batch res[0] (qwen4_mtp_kv with T=1 used scratch_["res"], not batch_["res"]!)
     }
 
@@ -2880,7 +2884,7 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
           stamps_.clear();
           stamp("start");
         }
-        qwen4_mtp_kv(BA + boff_["mtp_emb"] + uint64_t(H) * 4, BA + boff_["res"],
+        qwen4_mtp_kv(emb + uint64_t(H) * 4, BA + boff_["res"],
                      Tn - 1, pos0, true, false);
         stamp("mtp.kv");
       }
