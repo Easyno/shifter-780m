@@ -3,7 +3,7 @@ CXXFLAGS ?= -O2 -g -std=c++20 -Wall -Wextra -Wshadow -Wno-missing-field-initiali
 WITH_HSA ?= 0
 BUILD := build
 SRC := src
-OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/exl3_loader.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/qwen4.o $(BUILD)/vision.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/tool_grammar.o $(BUILD)/serve.o $(BUILD)/main.o
+OBJS := $(BUILD)/vk.o $(BUILD)/checkpoint.o $(BUILD)/exl3_loader.o $(BUILD)/model.o $(BUILD)/prefill.o $(BUILD)/inkling.o $(BUILD)/qwen4.o $(BUILD)/qwen4_lora.o $(BUILD)/vision.o $(BUILD)/dspark.o $(BUILD)/spec.o $(BUILD)/sampler.o $(BUILD)/tool_grammar.o $(BUILD)/serve.o $(BUILD)/main.o
 SHADERS := $(wildcard $(SRC)/shaders/*.comp $(SRC)/shaders/*.glsl)
 
 # ---- Optional native gfx1103 kernels (HIP via clang) on ROCr / ROCm ----
@@ -103,6 +103,16 @@ $(BUILD)/bench_gemm_vk: bench/bench_gemm_vk.cpp $(BUILD)/vk.o
 
 $(BUILD)/bench_moe_vk: bench/bench_moe_vk.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
+
+.PHONY: test-lora test-lora-vulkan
+$(BUILD)/lora_test: tests/lora_test.cpp $(BUILD)/qwen4_lora.o $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@
+
+test-lora: $(BUILD)/lora_test
+	.venv/bin/python -m unittest discover -s tests -p test_lora.py
+
+test-lora-vulkan: $(BUILD)/lora_test $(BUILD)/spv/.stamp
+	$(BUILD)/lora_test --vulkan
 
 $(BUILD)/spv/.stamp: $(SHADERS)
 	sh $(SRC)/shaders/build.sh $(BUILD)/spv

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -95,6 +96,17 @@ def model_fingerprint(path):
     return h.hexdigest()[:32]
 
 
+def lora_fingerprint(path, scale):
+    h = hashlib.sha256(f"lm_head-v1:{float(scale).hex()}".encode())
+    for name in ("adapter_config.json", "adapter_model.safetensors"):
+        with open(os.path.join(path, name), "rb") as f:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: f.read(65536), b""):
+                digest.update(chunk)
+            h.update(digest.digest())
+    return h.hexdigest()
+
+
 def prefix_key(model_fp, tokens):
     h = hashlib.sha256()
     h.update(f"{model_fp}:{len(tokens)}:".encode())
@@ -139,6 +151,7 @@ class Engine:
     """The C++ worker process and the token sequence its state holds."""
 
     def __init__(self, model, capacity, engine, cache_dir=None, draft="", engram="", mmproj="", spec_k=3, mtp_vocab=65536, mtp_file="", eos=QWEN_EOS,
+                 lora="", lora_scale=1.0,
                  session_slots=0, session_max_tokens=32768, stall_timeout=0.0,
                  preempt=False, preempt_chunk=FEED_CHUNK, kv_budget=0, device=""):
         self.preempt = bool(preempt)  # --preempt: a newer foreground request stops the one in flight
@@ -152,6 +165,11 @@ class Engine:
             cmd += ["--engram", engram]
         if mmproj:
             cmd += ["--mmproj", mmproj]
+        if not math.isfinite(lora_scale) or (not lora and lora_scale != 1):
+            raise ValueError("--lora-scale requires --lora and a finite value")
+        self.lora, self.lora_scale = lora, lora_scale
+        if lora:
+            cmd += ["--lora", lora, "--lora-scale", str(lora_scale)]
         if spec_k > 0:
             cmd += ["--spec-k", str(spec_k), "--mtp-vocab", str(mtp_vocab)]
             if mtp_file:
@@ -172,6 +190,9 @@ class Engine:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(engram)).encode()).hexdigest()[:32]
         if mmproj:
             self.model_fp = hashlib.sha256((self.model_fp + ":" + model_fingerprint(mmproj)).encode()).hexdigest()[:32]
+        if lora:
+            self.lora_fp = lora_fingerprint(lora, lora_scale)
+            self.model_fp = hashlib.sha256(f"{self.model_fp}:{self.lora_fp}".encode()).hexdigest()[:32]
         self.cache_dir = cache_dir or ""
         self.tokens = []      # sequence the engine state has consumed
         self.active = {}      # slot -> tokens strictly along the current valid KV prefix
@@ -223,6 +244,8 @@ class Engine:
             raise WorkerFailure(f"engine failed to start: {e}") from None
         try:
             hello = self.read()
+            if self.lora and lora_fingerprint(self.lora, self.lora_scale) != self.lora_fp:
+                raise WorkerFailure("LoRA changed on disk; restart the server to refresh cache identity")
             self.capacity, self.vocab, self.spec_k, self.vision = self._parse_hello(hello, self.cmd[0])
             self.kv_row_bytes = int(hello.get("kv_row_bytes", 512))
             self.kv_pos_bytes = int(hello.get("kv_pos_bytes", 0))

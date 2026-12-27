@@ -73,6 +73,16 @@ int main(int argc, char **argv) try {
     else if (a == "--mtp") o.mtp = true;
     else if (a == "--draft") { o.draft = next(); o.mtp = true; }
     else if (a == "--engram") o.engram = next();
+    else if (a == "--lora") {
+      o.lora = next();
+      if (o.lora.empty()) throw std::runtime_error("empty --lora path");
+    } else if (a == "--lora-scale") {
+      auto value = next();
+      size_t end;
+      o.loraScale = std::stof(value, &end);
+      if (end != value.size() || !std::isfinite(o.loraScale))
+        throw std::runtime_error("invalid --lora-scale");
+    }
     else if (a == "--mmproj") o.mmproj = next();
     else if (a == "--mtp-file") { o.mtpFile = next(); o.mtp = true; }
     else if (a == "--probe-vision") {
@@ -87,6 +97,8 @@ int main(int argc, char **argv) try {
     else if (a == "--check-verify") { checkVerify = true; o.mtp = true; }
     else throw std::runtime_error("unknown argument " + a);
   }
+  if (o.lora.empty() && o.loraScale != 1)
+    throw std::runtime_error("--lora-scale requires --lora");
   if (!layersIn.empty()) {
     // Teacher forcing: IN holds [layers][H] residual inputs (ref x before
     // each layer); run each layer alone at position 0 on fresh state.
