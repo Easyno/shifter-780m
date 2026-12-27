@@ -87,3 +87,54 @@ exercise long-context memory pressure.
 To roll back, stop the test server and restart the same command without
 both LoRA flags. Original prefix caches remain usable. No model conversion,
 file restoration or cache deletion is needed.
+
+## Recorded K12 Radeon 780M validation (2026-12-27)
+
+Reported by the K12 operator for implementation commit
+[`cc0c9012f645ee3d9a46eb6f836b8f43d5a69878`](https://github.com/Easyno/shifter-780m/commit/cc0c9012f645ee3d9a46eb6f836b8f43d5a69878),
+based on `39d364651808908d2157614e93500992a6b6e28f`, with the pinned
+Korean adapter above. These results apply to that implementation, not
+automatically to a later merge with upstream changes.
+
+- K12: Radeon 780M (Mesa RADV PHOENIX), 32 GB dual-channel DDR5-5600,
+  Qwen4-35B-A3B EXL3 4.17 bpw, Q8 KV, SQ5, MTP K=3,
+  capacity 49,152 tokens and chunk size 1024.
+- The actual model tokenizer and adapter passed the C++ loader check at
+  scales 0 and 1. The standalone Radeon shader test matched the CPU
+  reference for 1, 4 and 8 rows, including byte-identical zero-scale output.
+- Full-model inference completed both without the adapter and at scale 0.
+  Scale 1 subsequently loaded twice in approximately 42 seconds and
+  completed the short and long-context requests.
+
+| Measured metric | Stock | Scale 1 |
+| --- | ---: | ---: |
+| Short-request prefill (tokens/s) | 213.26 | 211.23 |
+| Short-request generation (tokens/s) | 26.82 | 28.50 |
+| MTP acceptance | 39.18% | 41.70% |
+| Korean answers with unintended Han characters | 1/3 | 0/3 |
+| Near-capacity request time to first token (s) | 55.98 | 55.66 |
+
+At scale 1, the 47,566-token input returned the requested Korean
+verification phrase. Tool names and arguments were correct in 2/2 cases.
+Initialization reached host memory PSI full avg10 of 4.68% during the
+successful trial; the test continued after stabilization. No OOM or GPU
+errors were observed. These are operator-reported measurements using
+previously collected stock results, not a new paired benchmark or a
+statistically established speedup or language-quality improvement.
+The small sample does not establish a general absence of language leakage,
+and a factual word-choice error was observed after deployment. Dedicated
+full-model logprob/perplexity, cache isolation and batched-versus-sequential
+verification/rollback results were not included in this operator report.
+
+Scale 1 was subsequently deployed on K12 using the previously validated
+binary, with the existing context, KV, SQ, MTP, chunk and API settings.
+The operator confirmed API and OpenClaw responses, Korean generation,
+tool calls (2/2), memory guard and telemetry operation, and preservation of
+the stock binary and service configuration for rollback. The original
+model weights were not modified.
+
+For future upgrades, keep the tested commit or binary as a rollback
+baseline, integrate upstream changes on a separate branch, and rerun the
+relevant tests before deploying. At the time of documenting this report,
+the fork's `master` included 47 additional commits beyond the tested base;
+merging the PR into that branch does not validate the combined source on K12.
