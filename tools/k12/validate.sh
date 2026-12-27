@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 mode=${1:-smoke}
 case "$mode" in
-    smoke|mtp|vocab|confidence|all|prefill|long|sample|uma|trace|check) ;;
-    *) echo "usage: $0 [smoke|mtp|vocab|confidence|all|prefill|long|sample|uma|trace|check]" >&2; exit 2 ;;
+    smoke|mtp|vocab|confidence|all|prefill|long|sample|uma|trace|verify|check) ;;
+    *) echo "usage: $0 [smoke|mtp|vocab|confidence|all|prefill|long|sample|uma|trace|verify|check]" >&2; exit 2 ;;
 esac
 : "${QWEN4_TEST_MODEL:?set EXL3 directory}" "${QWEN4_LORA:?set PEFT directory}" "${QWEN4_ENGRAM:?set engram file}"
 for path in "$QWEN4_TEST_MODEL"/{config.json,tokenizer.json,model.safetensors.index.json} \
@@ -26,6 +26,12 @@ out=${K12_OUT:-build/k12-$mode-$(date -u +%Y%m%dT%H%M%SZ)}
 common=(--model "$QWEN4_TEST_MODEL" --engram "$QWEN4_ENGRAM" --lora "$QWEN4_LORA")
 run=(.venv/bin/python tools/k12/bench.py "${common[@]}" --out "$out")
 case "$mode" in
+    verify)
+        : "${K12_CASES:?set the original token-ID cases JSON}"
+        make build/engine test-k12-shared-sq
+        .venv/bin/python -m tools.k12.verify "${common[@]}" --out "$out" \
+            --cases "$K12_CASES" --tokens "${K12_TOKENS:-96}"
+        ;;
     check)
         mkdir "$out"
         make test-k12-sampling test-grammar test-k12-uma test-lora-vulkan

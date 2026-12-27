@@ -170,7 +170,7 @@ def measure(proc, ids, category, limit, temp, seed):
                 allocated_bytes=mem["allocated_bytes"], **sums, **stats)
 
 
-def execute(args, config, prompts, table, index):
+def execute(args, config, prompts, table, index, *, lora_scale=1):
     k, size, policy, order, chunk = config
     env = dict(os.environ, ENGINE_KV_Q8="1", ENGINE_DENSE_SQ="5", ENGINE_MTP_PROFILE="1",
                ENGINE_SPEC_CONF=CONF[policy])
@@ -178,8 +178,10 @@ def execute(args, config, prompts, table, index):
     if order == "ko":
         env["ENGINE_MTP_VOCAB_FILE"] = str(args.order)
     cmd = [args.engine, "--serve", "--model", args.model, "--engram", args.engram,
-           "--lora", args.lora, "--lora-scale", "1", "--capacity", str(CAPACITY),
+           "--capacity", str(CAPACITY),
            "--chunk", str(chunk), "--spec-k", str(k), "--mtp-vocab", str(size)]
+    if lora_scale is not None:
+        cmd.extend(["--lora", args.lora, "--lora-scale", str(lora_scale)])
     if args.timing:
         cmd.append("--timing")
     start = perf_counter()
