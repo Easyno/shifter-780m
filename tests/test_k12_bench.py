@@ -47,7 +47,7 @@ for line in sys.stdin:
 """)
             worker.chmod(0o700)
             args = SimpleNamespace(engine=worker, out=path, order=path, model=path, engram=path,
-                                   lora=path, tokens=2, warmup=1, repeat=1, temperature=0, suite="smoke")
+                                   lora=path, tokens=2, warmup=1, repeat=1, temperature=0, suite="smoke", timing=False)
             bench.run(args, {"ko": [4, 5]}, None)
             rows = json.loads((path / "results.json").read_text())
             self.assertEqual(len(rows), 3)
@@ -57,6 +57,15 @@ for line in sys.stdin:
             self.assertEqual(rows[1]["acceptance"], 0.5)
             self.assertEqual(rows[2]["rollback_gpu_ms"], 2)
             self.assertTrue(all(r["greedy_match"] for r in rows))
+
+    def test_adaptive_comparison(self):
+        rows = [dict(worker=w, k=3, shortlist=65536, order="ko", policy=policy, chunk=1024,
+                     category=c, greedy_match=True, generation_tps=rate)
+                for w, policy, rates in [(0, "short", [3, 3, 100]), (1, "default", [5, 6, 6])]
+                for c in ("ko", "code") for rate in rates]
+        self.assertEqual(bench.compare(rows)[0]["policy"], "default")
+        rows[-1]["greedy_match"] = None
+        self.assertFalse(bench.compare(rows)[1]["eligible"])
 
     def test_mismatch_fails_after_writing(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
+from statistics import median
 import sys
 from time import perf_counter
 
@@ -62,6 +64,27 @@ def snapshot(pid):
     return dict(rss_kib=status["VmRSS"], peak_kib=status["VmHWM"], swap_kib=status["VmSwap"],
                 available_kib=mem["MemAvailable"], read_bytes=io["read_bytes"], rchar=io["rchar"],
                 pgmajfault=vm["pgmajfault"], pswpin=vm["pswpin"], pswpout=vm["pswpout"])
+
+
+def watch(pid, path, done):
+    """Include startup and reclaim pressure even if the worker fails to say hello."""
+    start = perf_counter()
+    with path.open("x") as f:
+        while not done.is_set():
+            try:
+                row = snapshot(pid)
+            except (OSError, KeyError):
+                return  # worker has exited
+            for resource in ("memory", "io"):
+                try:
+                    lines = Path(f"/proc/pressure/{resource}").read_text().splitlines()
+                except OSError:
+                    continue
+                for line in lines:
+                    kind, avg10, *_ = line.split()
+                    row[f"{resource}_{kind}_avg10"] = float(avg10.split("=")[1])
+            print(json.dumps(dict(seconds=perf_counter() - start, **row)), file=f, flush=True)
+            done.wait(1)
 
 
 def request(proc, op=None, **kw):
@@ -120,6 +143,8 @@ def measure(proc, ids, category, limit, temp, seed):
         d, a = result["drafted"], result["accepted"]
         if not new or len(tokens) + len(new) > limit or not 0 <= a <= d:
             raise RuntimeError("invalid next_spec result")
+        if "rollback_commit_ms" in result and "rollback_gpu_ms" not in result:
+            raise RuntimeError("missing rollback GPU timestamps")
         if d and ("draft_ms" not in result or "verify_ms" not in result):
             raise RuntimeError("missing MTP timing instrumentation")
         tokens.extend(new)
@@ -155,9 +180,14 @@ def execute(args, config, prompts, table, index):
     cmd = [args.engine, "--serve", "--model", args.model, "--engram", args.engram,
            "--lora", args.lora, "--lora-scale", "1", "--capacity", str(CAPACITY),
            "--chunk", str(chunk), "--spec-k", str(k), "--mtp-vocab", str(size)]
+    if args.timing:
+        cmd.append("--timing")
     start = perf_counter()
     with (args.out / f"worker-{index}.log").open("x") as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, stderr=log)
+        done = threading.Event()
+        watcher = threading.Thread(target=watch, args=(proc.pid, args.out / f"pressure-{index}.jsonl", done))
+        watcher.start()
         try:
             hello = request(proc)
             startup = perf_counter() - start
@@ -183,6 +213,8 @@ def execute(args, config, prompts, table, index):
             (args.out / f"worker-{index}.json").write_text(json.dumps(
                 dict(hello=hello, profile=info, loaded=loaded, trimmed=trimmed), indent=2))
         finally:
+            done.set()
+            watcher.join()
             proc.stdin.close()
             try:
                 proc.wait(timeout=30)
@@ -193,6 +225,22 @@ def execute(args, config, prompts, table, index):
             proc.stdout.close()
         if proc.returncode:
             raise RuntimeError(f"worker exited {proc.returncode}")
+
+
+def compare(rows):
+    """Rank tested settings on paired greedy prompts, never change a running server."""
+    summary = []
+    for worker in sorted({r["worker"] for r in rows}):
+        subset = [r for r in rows if r["worker"] == worker]
+        groups = {name: [r for r in subset if r["category"] == name]
+                  for name in sorted({r["category"] for r in subset})}
+        rates = {name: median(r["generation_tps"] for r in group) for name, group in groups.items()}
+        eligible = (all(r["greedy_match"] is True for r in subset)
+                    and all(len(g) >= 3 for g in groups.values()))
+        params = {key: subset[0][key] for key in ("worker", "k", "shortlist", "policy", "order", "chunk")}
+        summary.append(dict(**params, eligible=eligible, median_tps=rates,
+                            balanced_tps=len(rates) / sum(1 / rate for rate in rates.values())))
+    return sorted(summary, key=lambda r: (r["eligible"], r["balanced_tps"]), reverse=True)
 
 
 def run(args, prompts, table):
@@ -216,6 +264,7 @@ def run(args, prompts, table):
                 temp.replace(args.out / "results.json")
     if any(r["greedy_match"] is False for r in rows):
         raise SystemExit("greedy token mismatch, inspect results.json before considering any change")
+    (args.out / "summary.json").write_text(json.dumps(compare(rows), indent=2))
 
 
 def main():
@@ -227,6 +276,7 @@ def main():
     ap.add_argument("--suite", choices=["smoke", "mtp", "confidence", "vocab", "prefill", "all"], default="smoke")
     ap.add_argument("--tokens", type=int, default=96)
     ap.add_argument("--length", type=int, default=0)
+    ap.add_argument("--timing", action="store_true", help="include engine feed timestamps in worker logs")
     ap.add_argument("--temperature", type=float, default=0)
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--warmup", type=int, default=1)
@@ -245,12 +295,20 @@ def main():
         ap.error("prompt plus generation exceeds 48K")
     table = None
     if "tools" in prompts:
-        data, special = token_byte_table(json.loads(tokenizer.read_text()), 248320)
+        if tok.token_to_id("<tool_call>") != 248058:
+            ap.error("unexpected Qwen4 tool trigger")
+        byte_table = token_byte_table(json.loads(tokenizer.read_text()), 248320)
+        if not byte_table:
+            ap.error("tool workload requires a ByteLevel BPE tokenizer")
+        data, special = byte_table
         table = dict(bytes_b64=[base64.b64encode(b).decode() for b in data], special=special)
     a.out.mkdir(parents=True, exist_ok=False)
     files = [a.engine, a.order, tokenizer, a.model / "config.json", a.lora / "adapter_config.json",
              a.lora / "adapter_model.safetensors"]
-    manifest = dict(args=vars(a), sha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
+    overrides = {k: os.getenv(k) for k in ("ENGINE_Q4_DIRECT_EMBED", "ENGINE_LAZY_STAGING",
+                                           "ENGINE_GDN_SPL", "ENGINE_PLE_TRACE", "ENGINE_NO_PLE_EARLY")}
+    manifest = dict(args=vars(a), overrides=overrides,
+                    sha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
                     revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip())
     (a.out / "manifest.json").write_text(json.dumps(manifest, indent=2, default=str))
     run(a, prompts, table)
