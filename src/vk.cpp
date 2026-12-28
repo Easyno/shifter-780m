@@ -333,7 +333,9 @@ Gpu::Gpu(bool verbose, const std::string &device) {
       pipeCache_ = VK_NULL_HANDLE;
   }
 
-  staging_ = alloc_host(stagingBytes, "staging");
+  const char *lazy = std::getenv("ENGINE_LAZY_STAGING");
+  if (!lazy || std::strcmp(lazy, "1") != 0)
+    staging_ = alloc_host(stagingBytes, "staging");
   if (verbose)
     std::fprintf(stderr,
                  "vk: %s, device-local %.2f GiB (budget %.2f), host %.2f GiB (budget %.2f), "
@@ -730,6 +732,7 @@ void Gpu::upload(const Buffer &dst, std::size_t offset, const void *src, std::si
     std::memcpy(static_cast<char *>(dst.map) + offset, src, n);
     return;
   }
+  if (!staging_.buffer) staging_ = alloc_host(stagingBytes, "staging");
   auto *p = static_cast<const char *>(src);
   while (n) {
     std::size_t step = std::min(n, staging_.size);
@@ -751,6 +754,7 @@ void Gpu::upload_stage(const Buffer &dst, std::size_t offset, const void *src, s
         std::chrono::steady_clock::now() - tD).count());
     return;
   }
+  if (!staging_.buffer) staging_ = alloc_host(stagingBytes, "staging");
   if (n >= staging_.size) { // larger than one staging slot: stream it directly
     upload_flush();
     auto tD = std::chrono::steady_clock::now();
@@ -787,6 +791,7 @@ void Gpu::upload_stage_fd(int fd, std::size_t fileOff, const Buffer &dst, std::s
         std::chrono::steady_clock::now() - tD).count());
     return;
   }
+  if (!staging_.buffer) staging_ = alloc_host(stagingBytes, "staging");
   while (n) {
     std::size_t step = std::min(n, staging_.size);
     if (stagedUsed_ + step > staging_.size || staged_.size() >= 4096)
@@ -830,6 +835,7 @@ void Gpu::download(const Buffer &src, std::size_t offset, void *dst, std::size_t
     std::memcpy(dst, static_cast<const char *>(src.map) + offset, n);
     return;
   }
+  if (!staging_.buffer) staging_ = alloc_host(stagingBytes, "staging");
   auto *p = static_cast<char *>(dst);
   while (n) {
     std::size_t step = std::min(n, staging_.size);

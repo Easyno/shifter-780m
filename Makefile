@@ -104,6 +104,20 @@ $(BUILD)/bench_gemm_vk: bench/bench_gemm_vk.cpp $(BUILD)/vk.o
 $(BUILD)/bench_moe_vk: bench/bench_moe_vk.cpp $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) $< $(BUILD)/vk.o -o $@ -lvulkan
 
+.PHONY: test-k12-uma
+$(BUILD)/k12_uma: tests/k12_uma.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@
+
+test-k12-uma: $(BUILD)/k12_uma $(BUILD)/spv/.stamp
+	$<
+
+.PHONY: test-k12-sampling
+$(BUILD)/k12_sampling: tests/k12_sampling.cpp $(BUILD)/sampler.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -o $@
+
+test-k12-sampling: $(BUILD)/k12_sampling
+	$<
+
 .PHONY: test-lora test-lora-vulkan
 $(BUILD)/lora_test: tests/lora_test.cpp $(BUILD)/qwen4_lora.o $(BUILD)/vk.o
 	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@
@@ -171,3 +185,37 @@ $(BUILD)/fa_slice_gpu: tests/qwen36_fa_slice.cpp $(SRC)/fa_slice.hpp $(BUILD)/vk
 
 test-fa-slice-gpu: $(BUILD)/fa_slice_gpu $(BUILD)/spv/.stamp
 	$< $(BUILD)/spv
+
+.PHONY: test-k12-shared-sq
+$(BUILD)/k12_shared_sq: tests/k12_shared_sq.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@
+
+test-k12-shared-sq: $(BUILD)/k12_shared_sq $(BUILD)/spv/.stamp
+	$<
+
+.PHONY: test-k12-parity
+$(BUILD)/k12_parity: tests/k12_parity.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -Isrc $^ -lvulkan -o $@
+
+test-k12-parity: $(BUILD)/k12_parity $(BUILD)/k12_shared_sq $(BUILD)/spv/.stamp
+	$(BUILD)/k12_shared_sq --dense
+	$(BUILD)/k12_parity
+
+.PHONY: test-k12-ko3
+$(BUILD)/k12_mtp_trace: tests/k12_mtp_trace.cpp $(SRC)/mtp_trace.hpp $(SRC)/qwen4_detail.hpp $(SRC)/checkpoint.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(SRC) -Ithird_party $< -o $@
+
+test-k12-ko3: $(BUILD)/k12_mtp_trace
+	$<
+	.venv/bin/python -m unittest discover -s tests -p test_k12_ko3.py
+
+.PHONY: test-k12-head test-k12-head-vulkan
+$(BUILD)/k12_head: tests/k12_head.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@
+
+test-k12-head: $(BUILD)/k12_head
+	$<
+
+test-k12-head-vulkan: $(BUILD)/k12_head $(BUILD)/spv/.stamp
+	$< --gpu

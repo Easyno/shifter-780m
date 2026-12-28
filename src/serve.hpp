@@ -1,5 +1,5 @@
 #pragma once
 #include "model.hpp"
 namespace eng {
-int serve_stdio(Model &m);
+int serve_stdio(Model &m, bool traceMtp = false);
 }
