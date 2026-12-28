@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 constexpr uint32_t H=16, KV=2, T=5, CAP=49152, R=272, D=256, K=512, C=K/32;
@@ -44,6 +45,29 @@ void witness() {
   }
   check(eng::q4::dense_prefix(0,1024,K)==1024, "short dense prefix");
   std::printf("gated dense split %a unsplit %a\n",dense(p),dense(fp16(p)));
+
+  // Position 3071 selects 1..512. V=1 only for pool 16, K=1 only
+  // for pool 17. A masked pool 0 added by row 3072 puts 16 and 17
+  // in the same block, so the V weight now rounds before accumulation.
+  auto sparse=[&](float weight) { return fp16(.5f*4*weight/(4+2044*p)); };
+  check(sparse(p)!=sparse(fp16(p)), "masked union witness");
+  std::printf("gated sparse %a extra masked pool %a\n",sparse(p),sparse(fp16(p)));
+  auto tiles=[](unsigned chunk, unsigned cap) {
+    std::vector<unsigned> ends;
+    for (unsigned pos=2051;pos<8192;) {
+      const unsigned avail=std::min(cap,chunk-pos%chunk);
+      const unsigned bt=eng::q4::sparse_rows(pos,avail);
+      check(bt && bt<=avail,"sparse bounds");
+      for (unsigned i=0;i<bt;i+=16) ends.push_back(pos+std::min(i+16,bt));
+      pos+=bt;
+    }
+    return ends;
+  };
+  const auto baseline=tiles(1024,512);
+  check(baseline.at(63)==3072 && baseline.back()==8192,"reference tile ends");
+  for (unsigned cap=128;cap<=512;cap+=16)
+    for (unsigned chunk : {1024u,2048u,4096u})
+      check(tiles(chunk,cap)==baseline,"chunk-dependent QSA tiles");
 
   // Around 1, adjacent binary16 values are separated by 2^-10.
   auto half=[](float x) { return std::round(x*1024.f)/1024.f; };

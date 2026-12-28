@@ -1374,9 +1374,11 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
     const uint32_t scoreStride = std::max<uint32_t>(16u, (totalMaxPools + 3u) & ~3u);
     uint32_t maxBt = uint32_t(std::min<uint64_t>(QsaMaxBatch, qsaScoresBytes / (uint64_t(scoreStride) * 4u)));
     maxBt = std::max<uint32_t>(16u, maxBt & ~15u);
-    for (uint32_t t0 = denseT; t0 < T; t0 += maxBt) {
-      const uint32_t bt = std::min(maxBt, T - t0);
+    for (uint32_t t0 = denseT; t0 < T;) {
       const uint32_t bPos0 = pos0 + t0;
+      const uint32_t rows = std::min(maxBt, T - t0);
+      // Even masked pools move other entries between 16-pool WMMA blocks.
+      const uint32_t bt = stableTiles ? q4::sparse_rows(bPos0, rows) : rows;
       const uint32_t maxRealPools = (bPos0 + bt) >> 2;
       if (gpu_.info().cooperativeMatrix) {
         if (bt >= 16u) {
@@ -1407,6 +1409,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
                    c.heads, c.kvHeads, bPos0, opt_.capacity, bt, QW, QsaMaxUnion};
       gpu_.dispatch(pipe_["q4_qsa_fa_h"], qf, numTiles, c.kvHeads);
       gpu_.barrier();
+      t0 += bt;
     }
   }
   stamp("attn.core");
