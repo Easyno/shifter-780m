@@ -208,12 +208,21 @@ def compare(left, right):
                 source=[prediction(run, at) for run in (left, right)] if at else None)
 
 
+def require_equal(report):
+    require(report["prefill_states"].get(N) == [] and report["committed_state_changes"].get(N+LIMIT) == [],
+            "missing or unequal final states, use --detail")
+    require(report["first_token_difference"] is None and report["prefill_logits_equal"]
+            and report["first_row_change"] is None and not any(report["prefill_states"].values())
+            and not any(report["committed_state_changes"].values()), "8K parity failure")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="op", required=True)
     audit_cmd = commands.add_parser("audit")
     audit_cmd.add_argument("package", type=Path)
     diff = commands.add_parser("compare")
+    diff.add_argument("--strict", action="store_true", help="fail on token, logit, tap or target state drift")
     diff.add_argument("inputs", type=Path, nargs=2)
     capture_cmd = commands.add_parser("capture")
     for key in ("package", "model", "engram", "lora", "out"):
@@ -229,7 +238,17 @@ def main():
         print(json.dumps(audit(args.package), indent=2))
         return
     if args.op == "compare":
-        print(json.dumps(compare(*(load(x/"capture.json") for x in args.inputs)), indent=2))
+        runs = [load(x/"capture.json") for x in args.inputs]
+        report = compare(*runs)
+        print(json.dumps(report, indent=2))
+        if args.strict:
+            for run in runs:
+                h = run["history"]
+                require(run["identity"]["detail"] and h["initial"] and
+                        all(c["state"] for c in h["chunks"]) and all(
+                            r["state"] and all(row.get("stages") for row in r["trace"]["rows"])
+                            for r in h["rounds"]), "strict comparison requires complete --detail captures")
+            require_equal(report)
         return
 
     ids = prompt(args.package)

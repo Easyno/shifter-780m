@@ -68,6 +68,17 @@ class LongTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             lc.compare(a, b)
 
+    def test_strict_same_ids_are_insufficient(self):
+        a, b = fixture("8k-k0"), fixture("k0-c4096")
+        with self.assertRaises(ValueError):
+            lc.require_equal(lc.compare(a,b))
+        for run in (a,b):
+            run["history"]["chunks"] = [dict(pos=lc.N, state={"L0.state": 9})]
+        lc.require_equal(lc.compare(a,b))
+        b["history"]["rounds"][15]["trace"]["rows"][0]["stages"][0][1] = 777
+        with self.assertRaises(ValueError):
+            lc.require_equal(lc.compare(a,b))
+
     def test_policy_controls(self):
         cases = [lc.CASES[name] for name in ("8k-base", "k3-ko64-default", "k3-base64-short", "8k-final")]
         self.assertEqual(set(cases), {(3, 1024, o, p) for o in ("base", "ko") for p in ("default", "short")})
