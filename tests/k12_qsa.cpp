@@ -81,9 +81,81 @@ struct Union { uint64_t sel,buf,cnt; uint32_t pos,n,top,max; };
 struct Group { uint64_t q,k,v,buf,cnt,part; uint32_t nh,nkv,pos,cap,chunks,pad; };
 struct Combine { uint64_t part,gate,y,cnt; uint32_t chunks,stride,nh,pad; };
 
+// Small WMMA negative controls. Only the arithmetic partition changes.
+void prefill(vk::Gpu &gpu) {
+  struct Dense { uint64_t q,k,v,gate,y; uint32_t nh,nkv,pos,cap,n,stride;
+                 uint64_t part; uint32_t per,pad; };
+  struct Reduce { uint64_t part,gate,y; uint32_t splits,n,nh,stride; };
+  struct Sparse { uint64_t q,k,v,buf,cnt,gate,y; uint32_t nh,nkv,pos,cap,n,stride,max; };
+  constexpr uint32_t cap=3076, pos=3059;
+  auto q=gpu.alloc_host(16*row*2,"half q"), gate=gpu.alloc_host(16*QW*4,"gate");
+  auto k=gpu.alloc_host(KV*cap*R,"k"), v=gpu.alloc_host(KV*cap*R,"v");
+  auto part=gpu.alloc_host(4*3*H*258*4,"partials"), y=gpu.alloc_host(16*row*2,"out");
+  for (auto *b : {&q,&gate,&k,&v}) std::memset(b->map,0,b->size);
+  for (unsigned i=0;i<16*H;++i) static_cast<uint16_t *>(q.map)[i*D]=0x4d00; // 20
+  auto cells=[&](bool dense) {
+    for (unsigned i=0;i<KV*cap;++i) {
+      unsigned j=i%cap;
+      auto set=[&](vk::Buffer &b,bool one) {
+        auto p=static_cast<uint8_t *>(b.map)+i*R;
+        p[0]=one ? 127 : 0;
+        reinterpret_cast<uint16_t *>(p+256)[0]=0x3c00;
+      };
+      set(k,dense ? j<576 : j/4==17);
+      set(v,dense ? j>=576 : j/4==16);
+    }
+  };
+  auto read=[&](unsigned t) {
+    gpu.host_barrier();
+    gpu.submit_wait();
+    uint16_t bits=static_cast<uint16_t *>(y.map)[t*row];
+    check(bits>0 && bits<0x7c00,"invalid prefill control");
+    for (unsigned h=1;h<H;++h)
+      check(static_cast<uint16_t *>(y.map)[t*row+h*D]==bits,"prefill heads differ");
+    return bits;
+  };
+  cells(true);
+  auto merge=gpu.pipeline("build/spv/attn_fa_merge.spv",sizeof(Reduce),{1});
+  auto dense=[&](unsigned split) {
+    auto fa=gpu.pipeline("build/spv/attn_fa.spv",sizeof(Dense),{1,split,1});
+    gpu.begin();
+    gpu.dispatch(fa,Dense{q.address,k.address,v.address,gate.address,y.address,
+                          H,KV,2048,cap,3,QW,part.address,9,0},1,KV,split ? 4 : 1);
+    if (split) {
+      gpu.barrier();
+      gpu.dispatch(merge,Reduce{part.address,gate.address,y.address,4,3,H,QW},3,H);
+    }
+    return read(0);
+  };
+  auto split=dense(1), full=dense(0);
+  std::printf("dense row 2048 split=%04x unsplit=%04x\n",split,full);
+  check(split!=full,"missing dense negative control");
+
+  cells(false);
+  auto sel=gpu.alloc_host(16*K*4,"pools"), buf=gpu.alloc_host(8192*8,"union"), cnt=gpu.alloc_host(4,"count");
+  for (unsigned i=0;i<16*K;++i) static_cast<uint32_t *>(sel.map)[i]=i%K+(i/K<13 ? 1 : 0);
+  auto un=gpu.pipeline("build/spv/qwen4_qsa_union.spv",sizeof(Union));
+  auto fa=gpu.pipeline("build/spv/qwen4_qsa_fa.spv",sizeof(Sparse),{1,1});
+  auto sparse=[&](unsigned n) {
+    gpu.begin();
+    gpu.dispatch(un,Union{sel.address,buf.address,cnt.address,pos,n,K,8192},1);
+    gpu.barrier();
+    gpu.dispatch(fa,Sparse{q.address,k.address,v.address,buf.address,cnt.address,gate.address,
+                           y.address,H,KV,pos,cap,n,QW,8192},1,KV);
+    auto result=read(12);
+    check(*static_cast<uint32_t *>(cnt.map)==K+(n>13),"union size");
+    return result;
+  };
+  auto shortTile=sparse(13), longTile=sparse(16);
+  std::printf("sparse row 3071 short=%04x full=%04x\n",shortTile,longTile);
+  check(shortTile!=longTile,"missing sparse negative control");
+  for (auto *b : {&q,&gate,&k,&v,&part,&y,&sel,&buf,&cnt}) gpu.free(*b);
+}
+
 void gpu_test() {
   vk::Gpu gpu;
   std::printf("device=%s cooperative=%u\n",gpu.info().name.c_str(),unsigned(gpu.info().cooperativeMatrix));
+  if (gpu.info().cooperativeMatrix) prefill(gpu);
   auto sparse=gpu.pipeline("build/spv/qwen4_qsa_attn.spv",sizeof(Attn),{1,0,1});
   auto merge=gpu.pipeline("build/spv/attn_merge.spv",sizeof(Merge),{0});
   auto q=gpu.alloc_host(T*row*4,"q"), gate=gpu.alloc_host(T*QW*4,"gate");
@@ -122,12 +194,28 @@ void gpu_test() {
       gpu.barrier();
     };
     for (unsigned t=0;t<n;++t) run(t,1,ref.address);
+    for (unsigned t=0;t<n;++t) run(t,1,out.address);
+    gpu.host_barrier();
+    gpu.submit_wait();
+    check(!std::memcmp(ref.map,out.map,n*row*4),"identical step dispatches disagree");
+    std::memset(out.map,0,n*row*4);
+    gpu.begin();
     run(0,n,out.address);
     gpu.host_barrier();
     gpu.submit_wait();
     auto x=static_cast<float *>(ref.map);
     check(std::all_of(x,x+n*row,[](float f){return std::isfinite(f);}),"nonfinite attention");
-    check(!std::memcmp(ref.map,out.map,n*row*4),"QSA step/verify mismatch");
+    if (std::memcmp(ref.map,out.map,n*row*4)) {
+      auto y=static_cast<float *>(out.map);
+      unsigned count=0;
+      for (unsigned i=0;i<n*row;++i) if (std::memcmp(x+i,y+i,4)) {
+        if (count++<4)
+          std::fprintf(stderr,"pos=%u T=%u t=%u head=%u d=%u step=%a batch=%a\n",
+                       pos,n,i/row,(i%row)/D,i%D,x[i],y[i]);
+      }
+      std::fprintf(stderr,"mismatches=%u/%u\n",count,n*row);
+      throw std::runtime_error("QSA step/verify mismatch");
+    }
     if (pos==8207) check(x[0]!=x[D],"FP32 Q lost before merge");
   }
   std::puts("Q8 QSA attention+gate T=2..5 bitwise equal");
