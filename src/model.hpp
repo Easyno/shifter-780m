@@ -137,6 +137,7 @@ public:
   std::map<std::string, double> last_timing() const { return timing_; }
   std::map<std::string, double> dspark_timing() const;
   std::map<std::string, uint64_t> mtp_trace_state();
+  void set_chunk_trace(std::function<void()> cb) { chunkTrace_ = std::move(cb); }
   const std::vector<float> &verify_detail() const { return verifyDetail_; }
   const std::vector<float> &last_trace() const { return trace_; }
 
@@ -338,6 +339,7 @@ private:
   const std::vector<uint32_t> *lpTargets_ = nullptr;
   std::vector<float> lpOut_;
   ProgressFn progressCb_;
+  std::function<void()> chunkTrace_;
   struct Snapshot {
     vk::Buffer state;
     vk::Buffer kv;

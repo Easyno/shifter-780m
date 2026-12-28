@@ -7,9 +7,11 @@
 int main() {
   using namespace eng;
   std::vector<float> v(248320);
+  v[169966] = 9.25f; v[271] = 9.5f; v[328] = 1; v[150684] = 4;
   v[171280] = 10.25f;
   v[180063] = 10.5f;
   auto score = mtp_trace::scores(v);
+  assert(score.at("169966-271") == -0.25 && score.at("328-149290") == 1 && score.at("87908-150684") == -4);
   assert(score.at("top") == 180063 && score.at("margin") == -0.25);
   v[13] = std::numeric_limits<float>::quiet_NaN();
   try {
@@ -33,8 +35,11 @@ int main() {
   data[3*d.stride + d.a8 + 2] = 1;
   data[3*d.stride + d.a8 + 4] = 2;
   data[4*d.stride - 1] = 3;
+  data[3*d.stride + d.tap(14)] = 7;
+  auto sparse = mtp_trace::stages(c, data, 3, 4, 8207);
   auto a = mtp_trace::stages(c, data, 0, 4);
   auto b = mtp_trace::stages(c, data, 3, 4);
+  assert(sparse.size() == b.size()+1);
   size_t differences = 0;
   for (size_t i=0; i<a.size(); ++i) {
     if (a[i] == b[i]) continue;

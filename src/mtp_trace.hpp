@@ -29,13 +29,20 @@ inline json scores(std::span<const float> logits) {
       !std::all_of(logits.begin(), logits.end(), [](float x){ return std::isfinite(x); }))
     throw std::runtime_error("mtp-trace: invalid logit row");
   auto best = std::max_element(logits.begin(), logits.end());
-  return {{"top", best - logits.begin()}, {"top_logit", *best},
+  json result{{"top", best - logits.begin()}, {"top_logit", *best},
           {"171280", logits[serial]}, {"180063", logits[observed]},
           {"margin", double(logits[serial]) - logits[observed]},
           {"hash", fingerprint(logits.data(), logits.size())}};
+  // The three 8K comparisons share the same full-vocabulary readback.
+  for (auto [a,b] : {std::pair{169966u,271u}, {328u,149290u}, {87908u,150684u}}) {
+    result[std::to_string(a)] = logits[a];
+    result[std::to_string(b)] = logits[b];
+    result[std::to_string(a) + "-" + std::to_string(b)] = double(logits[a]) - logits[b];
+  }
+  return result;
 }
 
-inline json stages(const sq::Config &c, const std::vector<float> &data, size_t t, size_t count) {
+inline json stages(const sq::Config &c, const std::vector<float> &data, size_t t, size_t count, uint32_t pos = 0) {
   const q4::Detail d(c);
   if (data.size() != count * d.stride || t >= count)
     throw std::runtime_error("mtp-trace: invalid readback layout");
@@ -45,7 +52,8 @@ inline json stages(const sq::Config &c, const std::vector<float> &data, size_t t
     out.push_back({name, fingerprint(x + off, n)});
   };
   const char *names[] = {"input", "qkv", "conv", "gated", "output", "ffn-input",
-                         "shared-gu", "shared-down", "ab", "z", "q", "attention-gated"};
+                         "shared-gu", "shared-down", "ab", "z", "q", "attention-gated",
+                         "indexer.qk", "indexer.q-rotated", "indexer.pools"};
   const size_t width = size_t(c.hcCount) * c.hidden;
   bool firstAttention = true;
   for (size_t i = 0; i < c.layers; ++i) {
@@ -54,7 +62,10 @@ inline json stages(const sq::Config &c, const std::vector<float> &data, size_t t
     if (!i && !c.fullAttention[i])
       for (auto k : {0,1,8,9,2,3,4,5}) tap(k);
     if (c.fullAttention[i] && firstAttention) {
+      tap(12);
+      tap(13);
       tap(10);
+      if (pos >= 2051) tap(14);
       tap(11);
       firstAttention = false;
     }

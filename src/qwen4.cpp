@@ -1508,6 +1508,9 @@ void Model::qwen4_layer_decode(uint32_t i, uint32_t pos0, uint32_t gdnIdx, uint3
     tap(4, scratch_, off_["tmp"], H);
   } else {
     qwen4_record_qsa_layer(p, attnIdx, R("cur"), 1, pos0, R("tmp"), false, false, false);
+    tap(12, scratch_, off_["iqk"], 640);
+    tap(13, scratch_, off_["iqr"], 256);
+    if (pos0 >= QsaDenseLimit) tap(14, scratch_, off_["qsa_sel"], QsaTopPools);
     tap(10, scratch_, off_["q"], c.heads * 256);
     tap(11, scratch_, off_["attn_o"], c.heads * 256);
   }
@@ -2068,6 +2071,9 @@ void Model::qwen4_layer_verify(uint32_t i, uint32_t Tn, uint32_t pos0, uint32_t 
     tap(4, batch_, boff_["tmp"], H);
   } else {
     qwen4_record_qsa_layer(p, attnIdx, R("cur"), Tn, pos0, R("tmp"), false, true, false);
+    tap(12, batch_, boff_["iqk"], 640);
+    tap(13, batch_, boff_["iqr"], 256);
+    if (pos0 + Tn > QsaDenseLimit) tap(14, batch_, boff_["qsa_sel"], QsaTopPools);
     tap(10, batch_, boff_["q"], c.heads * 256);
     tap(11, batch_, boff_["attn_o"], c.heads * 256);
   }
@@ -3048,6 +3054,8 @@ void Model::qwen4_prefill(const std::vector<uint32_t> &ids, const std::vector<Im
       pleTokenRing_[1] = int32_t(ids[c0]);
     }
     pos_ += Tn;
+    // After submit_wait and PLE ring commit, without splitting the original feed.
+    if (chunkTrace_) chunkTrace_();
   }
 }
 

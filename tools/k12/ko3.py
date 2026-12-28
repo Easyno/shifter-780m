@@ -63,13 +63,15 @@ def worker(args, k):
             require(proc.returncode == 0, "engine did not exit cleanly")
 
 
-def begin(proc, ids, *, forcing=False):
+def begin(proc, ids, *, forcing=False, settings=S, trace_chunks=False):
     require(request(proc, "reset")["pos"] == 0, "reset")
-    require(request(proc, "feed", ids=ids)["pos"] == len(ids), "feed")
+    fed = request(proc, "feed", ids=ids, **({"trace_chunks": True} if trace_chunks else {}))
+    require(fed["pos"] == len(ids), "feed")
     # A rejected suffix may include a stop ID. The forced step control must
     # evaluate it just like verify_forward, without early termination.
-    request(proc, "begin", **{key: S[key] for key in ("temperature", "seed", "top_k", "top_p")},
-            stop=[] if forcing else S["stop"], grammar=None)
+    request(proc, "begin", **{key: settings[key] for key in ("temperature", "seed", "top_k", "top_p")},
+            stop=[] if forcing else settings["stop"], grammar=None)
+    return fed
 
 
 def state(proc, pos, detail):
@@ -97,14 +99,14 @@ def capture(proc, k, out, detail):
     return dict(initial=initial, rounds=rounds)
 
 
-def validate(run, k):
-    """Ignore uncommitted speculative rows covering input 154 in earlier rounds."""
+def validate_rounds(run, k, prompt_len, limit, target):
+    """Ignore uncommitted speculative rows covering the target in earlier rounds."""
     tokens, pending, source, previous_hash = [], None, None, None
     for result in run["rounds"]:
         tr = result["trace"]
         pos, batch, keep = tr["start"], tr["batch"], tr["keep"]
         n = len(batch)
-        require(pos == len(PROMPT)+len(tokens) and tr["max"] == S["limit"]-len(tokens), "round gap/max")
+        require(pos == prompt_len+len(tokens) and tr["max"] == limit-len(tokens), "round gap/max")
         require(1 <= keep <= n <= k+1 and result["drafted"] == n-1
                 and result["accepted"] == keep-1 and result["pos"] == pos+keep
                 and result["toks"] == batch[:keep] and result["consumed"] == [True]*keep,
@@ -128,10 +130,15 @@ def validate(run, k):
                         "invalid decision")
         else:
             require(pending is None and tr["path"] in ("step", "empty-draft-step"), "step with pending")
-        if pos <= TARGET < pos+keep:
+        if pos <= target < pos+keep:
             source = result
         previous_hash = tr["rows"][keep-1]["hash"]
         tokens.extend(result["toks"])
+    return tokens, source
+
+
+def validate(run, k):
+    tokens, source = validate_rounds(run, k, len(PROMPT), S["limit"], TARGET)
     require(len(tokens) >= 75 and PROMPT + tokens[:74] == COMMON and source is not None,
             "missing target or earlier divergence; inspect raw trace")
     return tokens[74], source
@@ -145,6 +152,9 @@ def changes(a, b, draft=False):
 def compare(a, b):
     require(a["input_pos"] == b["input_pos"], "different input positions")
     out = {key: [a[key], b[key]] for key in ("top", "171280", "180063", "margin")}
+    for key in ("169966-271", "328-149290", "87908-150684"):
+        if key in a and key in b:
+            out[key] = [a[key], b[key]]
     out["logits_equal_hash"] = a["hash"] == b["hash"]
     if "stages" in a and "stages" in b:
         require([s[0] for s in a["stages"]] == [s[0] for s in b["stages"]], "incompatible taps")
@@ -221,13 +231,13 @@ def head_widths(proc):
                 passed=all(check["ok"] for check in checks))
 
 
-def replay(proc, history, selected, detail):
-    """Same K=3 engine, fresh 81-token feed, then decode exactly up to B."""
+def replay(proc, history, selected, detail, *, prompt=PROMPT, common=COMMON, settings=S):
+    """Same K=3 engine, fresh prompt feed, then decode exactly up to B."""
     t = selected["trace"]
     start, batch = t["start"], t["batch"]
-    begin(proc, PROMPT, forcing=True)
+    begin(proc, prompt, forcing=True, settings=settings)
     points = {r["pos"]: r["state"] for r in history["rounds"]}
-    points[len(PROMPT)] = history["initial"]
+    points[len(prompt)] = history["initial"]
     checkpoints = []
 
     def boundary(p):
@@ -236,9 +246,9 @@ def replay(proc, history, selected, detail):
             checkpoints.append(dict(pos=p, target=changes(points[p], actual),
                                     draft=changes(points[p], actual, True)))
 
-    boundary(len(PROMPT))
-    for pos in range(len(PROMPT), start):
-        force(proc, pos, COMMON[pos])
+    boundary(len(prompt))
+    for pos in range(len(prompt), start):
+        force(proc, pos, common[pos])
         boundary(pos+1)
     if len(batch) > 1:
         clean = probes(proc, start, [batch])[len(batch)]

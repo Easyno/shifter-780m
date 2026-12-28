@@ -125,6 +125,10 @@ std::map<std::string, uint64_t> Model::mtp_trace_state() {
   const uint64_t stride = uint64_t(opt_.capacity)*kv_row_bytes();
   uint32_t g = 0, a = 0;
   auto kv = [&](const std::string &prefix, uint32_t layer, uint32_t length) {
+    // Indexer K is independent of attention KV. A rejected suffix can leave
+    // a complete future pool in storage: only floor(length/4) are committed.
+    record(prefix+"rawK", qsaRawK_, uint64_t(layer)*opt_.capacity*256, uint64_t(length)*256);
+    record(prefix+"pooledK", qsaPooledK_, uint64_t(layer)*(opt_.capacity/4)*256, uint64_t(length/4)*256);
     for (uint32_t s = 0; s < 2*c.kvHeads; ++s) {
       const auto name = prefix + (s < c.kvHeads ? "k" : "v") + std::to_string(s % c.kvHeads);
       record(name, kv_, (2*layer*c.kvHeads+s)*stride, uint64_t(length)*kv_row_bytes());
@@ -158,7 +162,7 @@ int serve_stdio(Model &m, bool traceMtp) {
     json row = mtp_trace::scores(v);
     row["input_pos"] = pos;
     if (!m.verify_detail().empty()) {
-      row["stages"] = mtp_trace::stages(m.config(), m.verify_detail(), t, count);
+      row["stages"] = mtp_trace::stages(m.config(), m.verify_detail(), t, count, pos);
       const q4::Detail d(m.config());
       const float *x = m.verify_detail().data() + t * d.stride;
       row["head_bits"] = m.checkpoint().weight("text.output_head").exl3Bits;
@@ -271,10 +275,16 @@ int serve_stdio(Model &m, bool traceMtp) {
         pendingTok.reset();
         auto t0 = std::chrono::steady_clock::now();
         auto lastEmit = t0;
+        json chunks;
         struct ProgressGuard {
           Model &m;
-          ~ProgressGuard() { m.set_progress_cb({}); }
+          ~ProgressGuard() { m.set_progress_cb({}); m.set_chunk_trace({}); }
         } pg{m};
+        if (traceMtp && r.value("trace_chunks", false)) {
+          m.set_chunk_trace([&] {
+            chunks.push_back({{"pos", m.position()}, {"state", m.mtp_trace_state()}});
+          });
+        }
         m.set_progress_cb([&](uint32_t done, uint32_t total) {
           auto now = std::chrono::steady_clock::now();
           if (std::chrono::duration<double>(now - lastEmit).count() >= 0.5) {
@@ -312,7 +322,12 @@ int serve_stdio(Model &m, bool traceMtp) {
           for (auto &[k, v] : tm)
             std::fprintf(stderr, "   %-12s %8.2f ms\n", k.c_str(), v);
         }
-        reply({{"pos", m.position()}, {"seconds", s}});
+        json fed{{"pos", m.position()}, {"seconds", s}};
+        if (traceMtp && !ids.empty()) {
+          fed["logits"] = mtp_trace::scores(m.current_logits());
+          if (!chunks.is_null()) fed["chunks"] = std::move(chunks);
+        }
+        reply(fed);
       } else if (op == "begin") {
         sp = SampleParams{};
         sp.temperature = r.value("temperature", 0.0f);
