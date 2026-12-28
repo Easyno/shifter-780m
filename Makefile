@@ -164,3 +164,13 @@ $(BUILD)/k12_mtp_trace: tests/k12_mtp_trace.cpp $(SRC)/mtp_trace.hpp $(SRC)/qwen
 test-k12-ko3: $(BUILD)/k12_mtp_trace
 	$<
 	.venv/bin/python -m unittest discover -s tests -p test_k12_ko3.py
+
+.PHONY: test-k12-head test-k12-head-vulkan
+$(BUILD)/k12_head: tests/k12_head.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@
+
+test-k12-head: $(BUILD)/k12_head
+	$<
+
+test-k12-head-vulkan: $(BUILD)/k12_head $(BUILD)/spv/.stamp
+	$< --gpu

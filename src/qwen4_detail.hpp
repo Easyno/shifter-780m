@@ -5,7 +5,7 @@
 namespace eng::q4 {
 // --verify-detail only. Offsets in 32-bit elements within ONE token.
 struct Detail {
-  uint64_t head, taps, routes, stride;
+  uint64_t head, taps, routes, a8, stride;
   std::array<uint32_t, 12> width;
   explicit Detail(const sq::Config &c) {
     const uint32_t h = c.hidden, z = c.linValueHeads * 128;
@@ -16,7 +16,8 @@ struct Detail {
     taps = head + h + c.vocab;
     routes = taps;
     for (auto n : width) routes += n;
-    stride = routes + uint64_t(c.layers) * c.topK;
+    a8 = routes + uint64_t(c.layers) * c.topK;
+    stride = a8 + 4 + h / 2; // EXL3 header and two packed int8 vectors, no padding
   }
   uint64_t tap(size_t slot) const {
     uint64_t base = taps;

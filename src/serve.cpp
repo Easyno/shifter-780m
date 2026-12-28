@@ -157,8 +157,14 @@ int serve_stdio(Model &m, bool traceMtp) {
   auto traceRow = [&](uint32_t pos, const std::vector<float> &v, size_t t, size_t count) {
     json row = mtp_trace::scores(v);
     row["input_pos"] = pos;
-    if (!m.verify_detail().empty())
+    if (!m.verify_detail().empty()) {
       row["stages"] = mtp_trace::stages(m.config(), m.verify_detail(), t, count);
+      const q4::Detail d(m.config());
+      const float *x = m.verify_detail().data() + t * d.stride;
+      row["head_bits"] = m.checkpoint().weight("text.output_head").exl3Bits;
+      row["a8"] = {x[d.a8], x[d.a8 + 1], x[d.a8 + 2]};
+      row["pre_lora"] = mtp_trace::scores({x + d.head + m.config().hidden, m.config().vocab});
+    }
     return row;
   };
   // Opt-in wall times for the local benchmark. Commit includes KV refresh and

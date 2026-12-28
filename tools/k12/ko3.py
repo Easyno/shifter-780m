@@ -177,6 +177,50 @@ def force(proc, pos, token):
     return reply["step"]
 
 
+def probes(proc, start, batches):
+    snap = request(proc, "snapshot", slot=0, kv=True)
+    require(snap["ok"] and snap["kv"] and snap["pos"] == start, "snapshot")
+    rows = {}
+    for batch in batches:
+        result = request(proc, "mtp_probe", pos=start, batch=batch)
+        require(result["pos"] == start and result["batch"] == batch
+                and len(result["rows"]) == len(batch), "probe mismatch")
+        rows[len(batch)] = result["rows"]
+        restored = request(proc, "restore", slot=0)
+        require(restored["ok"] and restored["pos"] == start, "restore")
+    request(proc, "free_snapshot", slot=0)
+    return rows
+
+
+HEAD_BATCH = [86576, 13, 271, 550, 13]  # First four observed at B=153. Last ID only for T=5.
+
+
+def head_widths(proc):
+    start = 153
+    require(COMMON[start:] == HEAD_BATCH[:2], "wrong ko3 prefix")
+    begin(proc, PROMPT, forcing=True)
+    for pos in range(len(PROMPT), start):
+        force(proc, pos, COMMON[pos])
+    batches = probes(proc, start, [HEAD_BATCH[:n] for n in range(2, 6)])
+    steps = [force(proc, start+i, token) for i, token in enumerate(HEAD_BATCH)]
+    checks = []
+    for n, rows in batches.items():
+        for i, row in enumerate(rows):
+            ref = steps[i]
+            diff = compare(row, ref)
+            taps = dict(row["stages"])
+            valid = all(key in taps for key in ("head.input", "head.a8.header", "head.a8.primary",
+                                                "head.a8.residual", "head.pre_lora"))
+            ok = (valid and row["input_pos"] == start+i and row["head_bits"] == ref["head_bits"] == 5
+                  and row["a8"] == ref["a8"] and row["a8"][0] > 0 and row["a8"][1] > 0
+                  and row["pre_lora"] == ref["pre_lora"] and diff["first_different_tap"] is None
+                  and diff["logits_equal_hash"] and row["top"] == ref["top"]
+                  and (i != 1 or (row["top"] == 171280 and row["margin"] > 0)))
+            checks.append(dict(width=n, row=i, ok=ok, **diff))
+    return dict(start=start, inputs=HEAD_BATCH, batches=batches, steps=steps, checks=checks,
+                passed=all(check["ok"] for check in checks))
+
+
 def replay(proc, history, selected, detail):
     """Same K=3 engine, fresh 81-token feed, then decode exactly up to B."""
     t = selected["trace"]
@@ -197,15 +241,7 @@ def replay(proc, history, selected, detail):
         force(proc, pos, COMMON[pos])
         boundary(pos+1)
     if len(batch) > 1:
-        snap = request(proc, "snapshot", slot=0, kv=True)
-        require(snap["ok"] and snap["kv"] and snap["pos"] == start, "snapshot")
-        result = request(proc, "mtp_probe", pos=start, batch=batch)
-        require(result["pos"] == start and result["batch"] == batch
-                and len(result["rows"]) == len(batch), "probe mismatch")
-        clean = result["rows"]
-        restored = request(proc, "restore", slot=0)
-        require(restored["ok"] and restored["pos"] == start, "restore")
-        request(proc, "free_snapshot", slot=0)
+        clean = probes(proc, start, [batch])[len(batch)]
     steps = []
     for i, token in enumerate(batch):
         steps.append(force(proc, start+i, token))
@@ -227,10 +263,13 @@ def main():
         parser.add_argument("--"+key, type=Path, required=True)
     parser.add_argument("--engine", type=Path, default=ROOT/"build/engine")
     parser.add_argument("--detail", action="store_true")
+    parser.add_argument("--head-widths", action="store_true", help="also check B=153, T=2..5 with detail")
     parser.add_argument("--prior", type=Path, help="local JSON with original ko1 and ko2 prompt IDs")
     parser.add_argument("--replay", type=Path, help="saved capture.json; reuse history and only load K=3")
     parser.add_argument("--start", type=int, help="earlier recorded round start B to inspect")
     args = parser.parse_args()
+    if args.head_widths:
+        args.detail = True
     require(not (args.prior and args.replay), "cannot change prior prompts of saved history")
     args.out.mkdir(parents=True, exist_ok=False)
     identity = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in (
@@ -282,6 +321,9 @@ def main():
                              if r["trace"]["start"] == args.start and args.start <= TARGET), None)
             require(selected is not None, "not an observed start before the divergence")
         report = replay(proc, history, selected, args.detail)
+        if args.head_widths:
+            head = head_widths(proc)
+            save(args.out/"head.json", head)
     tr = source["trace"]
     index = TARGET-tr["start"]
     returned = next(r for r in history["rounds"] if r["pos"] > TARGET+1)["trace"]
@@ -300,6 +342,9 @@ def main():
     print(json.dumps(report["generated_75"]))
     for row in report["rows"]:
         print(json.dumps(row))
+    if args.head_widths:
+        require(head["passed"], "head width mismatch; inspect head.json")
+        require(actual == expected, "K=3 token 75 differs from K=0")
 
 
 if __name__ == "__main__":

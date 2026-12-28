@@ -113,3 +113,31 @@ class Ko3(TestCase):
         self.assertEqual(report["rows"][1]["history_vs_clean"]["first_different_tap"],
                          ["L0.gated", 99, 154])
         self.assertFalse(report["rows"][2]["committed"])
+
+    def test_head_widths(self):
+        def detail(pos):
+            r = row(pos)
+            r["stages"] += [["head."+k, pos] for k in
+                            ("input", "a8.header", "a8.primary", "a8.residual", "pre_lora")]
+            return dict(r, head_bits=5, a8=[1, .01, 0], pre_lora={"hash": pos})
+
+        def send(_, op, **kwargs):
+            if op == "mtp_probe":
+                batch = kwargs["batch"]
+                self.assertEqual(batch, [86576, 13, 271, 550, 13][:len(batch)])
+                rows = [detail(153+i) for i in range(len(batch))]
+                if corrupt and len(batch) == 4:
+                    rows[1]["stages"][-2][1] += 1
+                return dict(**kwargs, rows=rows)
+            return dict(ok=True, kv=True, pos=153)
+
+        for corrupt in (False, True):
+            with patch.object(ko3, "begin"), patch.object(ko3, "request", side_effect=send) as req, \
+                    patch.object(ko3, "force", lambda _, p, t: detail(p)):
+                out = ko3.head_widths(None)
+            self.assertEqual(sum(c.args[1] == "restore" for c in req.call_args_list), 4)
+            self.assertEqual(len(out["checks"]), 14)
+            self.assertEqual(out["passed"], not corrupt)
+            if corrupt:
+                failed, = [c for c in out["checks"] if not c["ok"]]
+                self.assertEqual(failed["first_different_tap"], ["head.a8.residual", 155, 154])

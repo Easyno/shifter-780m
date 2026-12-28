@@ -66,6 +66,9 @@ inline json stages(const sq::Config &c, const std::vector<float> &data, size_t t
     add(layer + "residual", i*width, width);
   }
   add("head.input", d.head, c.hidden);
+  add("head.a8.header", d.a8, 4);
+  add("head.a8.primary", d.a8 + 4, c.hidden / 4);
+  add("head.a8.residual", d.a8 + 4 + c.hidden / 4, c.hidden / 4);
   add("head.pre_lora", d.head + c.hidden, c.vocab);
   return out;
 }

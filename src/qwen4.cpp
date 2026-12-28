@@ -2309,6 +2309,9 @@ void Model::qwen4_head(uint64_t xnAddr, uint32_t T, uint64_t outLogits, bool bat
       const uint64_t headOff = verifyDetailOff_ + (t * layout.stride + layout.head) * 4;
       gpu_.copy(verifyMode ? batch_ : scratch_, om.at("cur") + uint64_t(t) * c.hidden * 4,
                 io_, headOff, uint64_t(c.hidden) * 4);
+      if (hw.codec == sq::Codec::EXL3)
+        gpu_.copy(verifyMode ? batch_ : scratch_, om.at(verifyMode ? "recd" : "a8") + uint64_t(t) * Rec4k,
+                  io_, verifyDetailOff_ + (t * layout.stride + layout.a8) * 4, 16 + 2 * c.hidden);
       gpu_.copy(io_, ioLogitsOff_ + uint64_t(t) * c.vocab * 4,
                 io_, headOff + uint64_t(c.hidden) * 4, uint64_t(c.vocab) * 4);
     }
