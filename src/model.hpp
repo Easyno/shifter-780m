@@ -27,6 +27,7 @@ struct Options {
   bool verbose = false;
   std::string device;
   bool timing = false; // per-stage GPU timestamps
+  bool verifyDetail = false; // opt-in Qwen4 verification readback
   bool trace = false;  // keep the residual after every layer (last_trace)
   bool a4 = false;     // prefill SHI4 projections with A4 activations (3-product profile)
   bool a4hsa = false;  // ... on native INT4 WMMA through HSA (experimental, see README)
@@ -113,6 +114,7 @@ public:
   // Covers FA split-K (fa_splits is bounded by this), dense verify, and
   // QSA verify chunks = T*(qsaTop/32)+1 (max 8*8*129=1032 <= 1280).
   static constexpr uint32_t PartMaxTokens = 1280;
+  double rollback_gpu_ms() const { return rollbackGpuMs_; }
   uint32_t max_verify() const { return isInkling_ ? 8u : 5u; }
   bool is_inkling() const { return isInkling_; }
   bool is_qwen4() const { return isQwen4_; }
@@ -140,6 +142,8 @@ public:
   // GPU time of the last step in ms, by stage, when Options::timing is set.
   std::map<std::string, double> last_timing() const { return timing_; }
   std::map<std::string, double> dspark_timing() const;
+  std::map<std::string, uint64_t> mtp_trace_state();
+  const std::vector<float> &verify_detail() const { return verifyDetail_; }
   const std::vector<float> &last_trace() const { return trace_; }
 
 private:
@@ -303,6 +307,7 @@ private:
   // GGML output head through gemm_iq: zeros (tile list / offsets) and per-T record counts (cnt[0] = T).
   vk::Buffer ggHeadZero_, ggHeadCnt_;
   vk::Buffer specState_, specGdnQkv_, specGdnAb_, specHiddens_, specTaps_;
+  double rollbackGpuMs_ = 0;
   uint32_t lastVerifyT_ = 0;
   std::vector<uint32_t> mtpVocabIds_;
   std::unique_ptr<DsparkEngine> dspark_;
@@ -338,7 +343,8 @@ private:
   uint32_t pos_ = 0;
   std::vector<std::string> stamps_;
   std::map<std::string, double> timing_;
-  std::vector<float> trace_;
+  uint64_t verifyDetailOff_ = 0;
+  std::vector<float> trace_, verifyDetail_;
   std::vector<float> lastLogits_;
   void emit_prefill_progress(uint32_t chunkStart, uint32_t chunkLen, uint32_t total,
                              uint32_t stepDone, uint32_t stepTotal) const {

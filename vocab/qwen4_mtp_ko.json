@@ -1,0 +1,114 @@
+{
+  "tokens": {
+    "assistant": 170,
+    "tools": 125,
+    "technical": 5141,
+    "general": 1063973,
+    "code": 11075,
+    "english": 9272
+  },
+  "documents": {
+    "train": {
+      "assistant": 8,
+      "tools": 4,
+      "technical": 4,
+      "general": 146162,
+      "code": 4,
+      "english": 1
+    },
+    "test": {
+      "assistant": 5,
+      "tools": 4,
+      "technical": 2,
+      "general": 48353,
+      "code": 3,
+      "english": 1
+    }
+  },
+  "default": {
+    "16384": {
+      "assistant": 21,
+      "tools": 97,
+      "technical": 1877,
+      "general": 166235,
+      "code": 9960,
+      "english": 7935
+    },
+    "24576": {
+      "assistant": 30,
+      "tools": 103,
+      "technical": 2150,
+      "general": 224301,
+      "code": 10317,
+      "english": 8279
+    },
+    "32768": {
+      "assistant": 42,
+      "tools": 106,
+      "technical": 2470,
+      "general": 260958,
+      "code": 10524,
+      "english": 8567
+    },
+    "49152": {
+      "assistant": 46,
+      "tools": 111,
+      "technical": 2771,
+      "general": 323634,
+      "code": 10758,
+      "english": 8866
+    },
+    "65536": {
+      "assistant": 63,
+      "tools": 114,
+      "technical": 3134,
+      "general": 401634,
+      "code": 10914,
+      "english": 9046
+    }
+  },
+  "korean": {
+    "16384": {
+      "assistant": 138,
+      "tools": 112,
+      "technical": 4793,
+      "general": 1017373,
+      "code": 10093,
+      "english": 8520
+    },
+    "24576": {
+      "assistant": 150,
+      "tools": 113,
+      "technical": 4948,
+      "general": 1050870,
+      "code": 10496,
+      "english": 8823
+    },
+    "32768": {
+      "assistant": 167,
+      "tools": 117,
+      "technical": 5089,
+      "general": 1063037,
+      "code": 10639,
+      "english": 8920
+    },
+    "49152": {
+      "assistant": 168,
+      "tools": 121,
+      "technical": 5104,
+      "general": 1063450,
+      "code": 10824,
+      "english": 9068
+    },
+    "65536": {
+      "assistant": 169,
+      "tools": 125,
+      "technical": 5118,
+      "general": 1063640,
+      "code": 10932,
+      "english": 9145
+    }
+  },
+  "sha256": "11c340484dd7e1c6a5cff43e252a521532e06cc9c4a794b6a23421f10e0f56b7",
+  "tokenizer": "Qwen4 BPE"
+}

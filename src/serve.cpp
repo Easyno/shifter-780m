@@ -13,6 +13,7 @@
 //    "tools":[{"name":..,"params":[..]|null,"required":[..]}]}: tool calls are then constrained to the
 //    chat template's Qwen XML form (tool_grammar.hpp) in every sampled, drafted and verified token.
 #include "serve.hpp"
+#include "mtp_trace.hpp"
 
 #include "prompt_lookup.hpp"
 #include "sampler.hpp"
@@ -106,7 +107,78 @@ static void reply(const json &j) {
   std::fflush(stdout);
 }
 
-int serve_stdio(Model &m) {
+// Compare only committed prefixes. The draft cache is shifted one token and
+// has a separate namespace; rejected future slots are deliberately excluded.
+std::map<std::string, uint64_t> Model::mtp_trace_state() {
+  if (!isQwen4_ || !opt_.verifyDetail || !pos_)
+    throw std::runtime_error("mtp_state requires Qwen4 --verify-detail and a prefix");
+  std::map<std::string, uint64_t> result;
+  std::vector<uint32_t> tmp;
+  auto record = [&](const std::string &key, const vk::Buffer &buf, uint64_t off, uint64_t bytes) {
+    if (off > buf.size || bytes > buf.size-off || bytes % 4)
+      throw std::runtime_error("mtp_state invalid buffer range");
+    if (!bytes) return;
+    tmp.resize(bytes / 4);
+    gpu_.download(buf, off, tmp.data(), bytes);
+    result[key] = mtp_trace::fingerprint(tmp.data(), tmp.size());
+  };
+  const auto &c = config();
+  const uint64_t matrix = uint64_t(c.linValueHeads)*128*128*4, ring = 3*8192*4;
+  const uint64_t stride = uint64_t(opt_.capacity)*kv_row_bytes();
+  uint32_t g = 0, a = 0;
+  auto kv = [&](const std::string &prefix, uint32_t layer, uint32_t length) {
+    const auto &bank = kv_bank(kvLayout_.bank(layer));
+    const auto base = kvLayout_.offset(layer);
+    for (uint32_t s = 0; s < 2*c.kvHeads; ++s) {
+      const auto name = prefix + (s < c.kvHeads ? "k" : "v") + std::to_string(s % c.kvHeads);
+      record(name, bank, base+s*stride, uint64_t(length)*kv_row_bytes());
+    }
+  };
+  for (uint32_t i = 0; i < c.layers; ++i) {
+    const auto layer = "L" + std::to_string(i) + ".";
+    if (c.fullAttention[i]) kv(layer, a++, pos_);
+    else {
+      const uint64_t offset = g++ * (matrix+ring);
+      record(layer+"state", state_, offset, matrix);
+      record(layer+"ring", state_, offset+matrix, ring);
+    }
+  }
+  const uint64_t hidden = uint64_t(c.hidden)*c.hcCount*4;
+  if (pleTable_) {
+    record("ple.ring", state_, pleRingOff_, 9*hidden);
+    result["ple.tokens"] = mtp_trace::fingerprint(&pleTokenRing_[0], 2);
+  }
+  if (mtpEnabled_) {
+    kv("draft.", mtpKvLayer_, pos_-1);
+    record("draft.hidden", scratch_, off_.at("mtp_last_h"), hidden);
+  }
+  return result;
+}
+
+int serve_stdio(Model &m, bool traceMtp) {
+  if (traceMtp && (!m.is_qwen4() || !m.checkpoint().is_exl3()))
+    throw std::runtime_error("--mtp-trace requires Qwen4 EXL3");
+  auto traceRow = [&](uint32_t pos, const std::vector<float> &v, size_t t, size_t count) {
+    json row = mtp_trace::scores(v);
+    row["input_pos"] = pos;
+    if (!m.verify_detail().empty()) {
+      row["stages"] = mtp_trace::stages(m.config(), m.verify_detail(), t, count);
+      const q4::Detail d(m.config());
+      const float *x = m.verify_detail().data() + t * d.stride;
+      row["head_bits"] = m.checkpoint().weight("text.output_head").exl3Bits;
+      row["a8"] = {x[d.a8], x[d.a8 + 1], x[d.a8 + 2]};
+      row["pre_lora"] = mtp_trace::scores({x + d.head + m.config().hidden, m.config().vocab});
+    }
+    return row;
+  };
+  // Opt-in wall times for the local benchmark. Commit includes KV refresh and
+  // state replay on partial acceptance, so report the two cases separately.
+  const bool profile = std::getenv("ENGINE_MTP_PROFILE") != nullptr;
+  using Clock = std::chrono::steady_clock;
+  auto tick = [&] { return profile ? Clock::now() : Clock::time_point{}; };
+  auto elapsedMs = [&](Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(tick() - start).count();
+  };
   std::string line;
   std::mt19937_64 rng(0x5eed);
   SampleParams sp;
@@ -150,7 +222,27 @@ int serve_stdio(Model &m) {
     try {
       json r = json::parse(line);
       std::string op = r.value("op", "");
-      if (op == "info") {
+      if (profile && op == "mtp_profile") {
+        reply({{"max_k", m.max_verify() - 1}, {"shortlist", m.mtp_shortlist().size()},
+               {"confidence", spec_conf_thresholds()}});
+      } else if (traceMtp && op == "mtp_state") {
+        reply({{"pos", m.position()}, {"state", m.mtp_trace_state()}});
+      } else if (traceMtp && op == "mtp_probe") {
+        // Diagnostic worker only. No new draft, sampling or commit. The
+        // caller restores the snapshot before taking any further steps.
+        auto batch = r.at("batch").get<std::vector<uint32_t>>();
+        if (!m.mtp_enabled() || pendingTok || !m.position() || r.at("pos") != m.position() ||
+            batch.size() < 2 || batch.size() > m.max_verify() ||
+            batch.size() > m.capacity()-m.position() ||
+            std::any_of(batch.begin(), batch.end(), [&](auto id){ return id >= m.config().vocab; }))
+          throw std::runtime_error("invalid mtp_probe batch or state");
+        std::vector<std::vector<float>> rows;
+        m.verify_forward(batch, rows);
+        json values = json::array();
+        for (size_t t = 0; t < rows.size(); ++t)
+          values.push_back(traceRow(m.position()+t, rows[t], t, rows.size()));
+        reply({{"pos", m.position()}, {"batch", batch}, {"rows", values}});
+      } else if (op == "info") {
         reply({{"vocab", m.config().vocab}, {"capacity", m.capacity()},
                {"pos", m.position()}, {"mtp", m.mtp_enabled()}, {"spec_k", m.spec_k()},
                {"vision", m.vision_enabled()}, {"caps", {{"force_token", true}, {"tool_grammar", true}}}});
@@ -350,7 +442,10 @@ int serve_stdio(Model &m) {
             hist.append(tok);
           gst = after(gst, tok);
         }
-        reply({{"tok", tok}, {"consumed", consumed}, {"pos", m.position()}});
+        json result{{"tok", tok}, {"consumed", consumed}, {"pos", m.position()}};
+        if (traceMtp && consumed)
+          result["step"] = traceRow(m.position()-1, m.current_logits(), 0, 1);
+        reply(result);
       } else if (op == "next_spec") {
         const auto &logits = m.current_logits();
         if (logits.empty())
@@ -361,6 +456,27 @@ int serve_stdio(Model &m) {
                  {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
           continue;
         }
+        const uint32_t startPos = m.position();
+        json trace;
+        if (traceMtp) {
+          trace = {{"start", startPos}, {"max", maxNew}, {"before", mtp_trace::scores(logits)},
+                   {"pending_in", pendingTok ? json(*pendingTok) : json(nullptr)}};
+        }
+        auto sendRound = [&](json &result, const char *path, uint32_t first) {
+          if (traceMtp) {
+            trace["path"] = path;
+            trace["pending_out"] = pendingTok ? json(*pendingTok) : json(nullptr);
+            trace["keep"] = m.position() - startPos;
+            if (!trace.contains("batch")) {
+              trace["batch"] = json::array({first});
+              trace["rows"] = json::array();
+              if (m.position() > startPos)
+                trace["rows"].push_back(traceRow(startPos, m.current_logits(), 0, 1));
+            }
+            result["trace"] = std::move(trace);
+          }
+          reply(result);
+        };
         uint32_t tok0;
         if (pendingTok) {
           tok0 = *pendingTok;
@@ -373,8 +489,9 @@ int serve_stdio(Model &m) {
         // Grammar state along the round: stAfter[i] follows batch[0..i].
         std::vector<ToolGrammar::State> stAfter{after(gst, tok0)};
         if (stop.count(tok0) || m.position() >= m.capacity()) {
-          reply({{"toks", {tok0}}, {"consumed", {false}},
-                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+          json result{{"toks", {tok0}}, {"consumed", {false}},
+                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}};
+          sendRound(result, "stop", tok0);
           continue;
         }
         uint32_t remCap = m.capacity() - m.position();
@@ -390,11 +507,13 @@ int serve_stdio(Model &m) {
           if (lookupOn)
             hist.append(tok0);
           gst = stAfter[0];
-          reply({{"toks", {tok0}}, {"consumed", {true}},
-                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+          json result{{"toks", {tok0}}, {"consumed", {true}},
+                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}};
+          sendRound(result, "step", tok0);
           continue;
         }
 
+        auto startDraft = tick();
         // Draft up to K tokens with MTP (lossless cumulative-confidence early-exit).
         std::vector<uint32_t> batch{tok0};
         batch.reserve(1 + K);
@@ -490,24 +609,42 @@ int serve_stdio(Model &m) {
           }
         }
         const uint32_t drafted = uint32_t(batch.size() - 1);
+        double draftMs = elapsedMs(startDraft);
         if (drafted == 0) {
           m.step(tok0);
           if (lookupOn)
             hist.append(tok0);
           gst = stAfter[0];
-          reply({{"toks", {tok0}}, {"consumed", {true}},
-                 {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}});
+          json result{{"toks", {tok0}}, {"consumed", {true}},
+                      {"pos", m.position()}, {"drafted", 0}, {"accepted", 0}};
+          if (profile) result["draft_ms"] = draftMs;
+          sendRound(result, "empty-draft-step", tok0);
           continue;
         }
 
         // Verify all tokens in one GPU submission.
         std::vector<std::vector<float>> tlogits;
+        auto startVerify = tick();
         m.verify_forward(batch, tlogits);
+        double verifyMs = elapsedMs(startVerify), commitMs = 0;
+
+        if (traceMtp) {
+          trace["batch"] = batch;
+          trace["rows"] = json::array();
+          trace["decisions"] = json::array();
+          for (size_t t = 0; t < tlogits.size(); ++t)
+            trace["rows"].push_back(traceRow(startPos+t, tlogits[t], t, tlogits.size()));
+        }
 
         std::vector<uint32_t> outToks{tok0};
         std::vector<bool> outConsumed{true};
         uint32_t keep = 1, accepted = 0;
         bool done = false;
+        auto commit = [&] {
+          auto start = tick();
+          m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
+          commitMs = elapsedMs(start);
+        };
 
         for (uint32_t d = 0; d < drafted; ++d) {
           // The target distribution under the grammar at this point: a refused draft is rejected and the
@@ -519,9 +656,11 @@ int serve_stdio(Model &m) {
           uint32_t corr = 0;
           bool ok = verify_sample(batch[d + 1], draftDists[d], p, rng, corr);
           uint32_t emit = ok ? batch[d + 1] : corr;
+          if (traceMtp)
+            trace["decisions"].push_back({{"row", d}, {"kind", ok ? "accept" : "correction"}, {"id", emit}});
           seen.insert(emit);
           if (stop.count(emit)) {
-            m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
+            commit();
             outToks.push_back(emit);
             outConsumed.push_back(false);
             done = true;
@@ -534,7 +673,7 @@ int serve_stdio(Model &m) {
             outConsumed.push_back(true);
           } else {
             m.ple_prefetch_after_commit(batch, keep, emit);
-            m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
+            commit();
             pendingTok = emit;
             done = true;
             break;
@@ -543,8 +682,10 @@ int serve_stdio(Model &m) {
         if (!done) {
           auto allowB = allowAt(stAfter[keep - 1]);
           uint32_t bonus = sample(tlogits[keep - 1], sp, rng, seen, ptr(allowB)); // before the commit (no rng use there)
+          if (traceMtp)
+            trace["decisions"].push_back({{"row", keep-1}, {"kind", "bonus"}, {"id", bonus}});
           m.ple_prefetch_after_commit(batch, keep, bonus);
-          m.verify_commit(batch, keep, tlogits[keep - 1], !lookedUp);
+          commit();
           seen.insert(bonus);
           if (stop.count(bonus) && outToks.size() < maxNew) {
             outToks.push_back(bonus);
@@ -557,9 +698,17 @@ int serve_stdio(Model &m) {
         if (lookupOn)
           for (uint32_t i = 0; i < keep; ++i)
             hist.append(batch[i]);
-        reply({{"toks", outToks}, {"consumed", outConsumed},
-               {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted},
-               {"lookup", lookedUp ? 1 : 0}});
+        json result{{"toks", outToks}, {"consumed", outConsumed},
+                    {"pos", m.position()}, {"drafted", drafted}, {"accepted", accepted},
+                    {"lookup", lookedUp ? 1 : 0}};
+        if (profile) {
+          result["draft_ms"] = draftMs;
+          result["verify_ms"] = verifyMs;
+          if (keep < batch.size()) result["rollback_gpu_ms"] = m.rollback_gpu_ms();
+          result[keep < batch.size() ? "rollback_commit_ms" : "full_commit_ms"] = commitMs;
+        }
+        if (traceMtp) trace["discarded"] = batch.size() - keep;
+        sendRound(result, keep < batch.size() ? "partial" : "full", tok0);
       } else {
         reply({{"error", "unknown op " + op}});
       }
