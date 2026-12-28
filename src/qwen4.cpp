@@ -5,6 +5,7 @@
 #include "qwen4_lora.hpp"
 #include "qwen4_shared.hpp"
 #include "qwen4_detail.hpp"
+#include "qwen4_prefill.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1342,43 +1343,30 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
   // - Dense WMMA FlashAttention for prefix tokens with pos < 2051
   // - QSA block-sparse attention in sub-batches of QsaBatch for tokens with pos >= 2051
   const uint32_t denseT = (pos0 < QsaDenseLimit) ? std::min(T, QsaDenseLimit - pos0) : 0u;
+  const bool stableTiles = kvQ8_ && gpu_.info().cooperativeMatrix &&
+                           ck_.weight(p + "attention.query").dqBits == 5;
   if (denseT > 0) {
-    if (!gpu_.info().cooperativeMatrix) {
-      // RDNA2: Wave32 FP32-FMA FlashAttention (attn_fa_rdna2, BM=16, BN=64).
-      // fa_splits splits short chunks over 64-key blocks; full denseT=2051 runs
-      // in ~30-40 ms/layer (well below amdgpu's 2,000 ms compute ring timeout).
+    auto dense = [&](uint32_t first, uint32_t count) {
+      const uint64_t offset = uint64_t(first) * c.heads * 256u * 2u;
+      const uint64_t gate = gateBase + uint64_t(first) * QW * 4u;
       uint32_t kbPer = 0;
-      uint32_t splits = fa_splits(denseT, pos0, kbPer);
+      const uint32_t splits = fa_splits(count, pos0 + first, kbPer);
+      FaPush fa{R("qh") + offset, kc, vc, gate, R("attn_o") + offset,
+                c.heads, c.kvHeads, pos0 + first, opt_.capacity, count, QW, R("part"), kbPer, 0};
       if (splits > 1) {
-        FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
-                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, R("part"), kbPer, 0};
-        gpu_.dispatch(pipe_["attn_fa_s"], fa, (denseT + 15u) / 16u, c.kvHeads, splits);
+        gpu_.dispatch(pipe_["attn_fa_s"], fa, (count + 15u) / 16u, c.kvHeads, splits);
         gpu_.barrier();
-        FaMergePush mg{R("part"), gateBase, R("attn_o"), splits, denseT, c.heads, QW};
-        gpu_.dispatch(pipe_["attn_fa_merge_h"], mg, denseT, c.heads);
+        FaMergePush mg{R("part"), gate, R("attn_o") + offset, splits, count, c.heads, QW};
+        gpu_.dispatch(pipe_["attn_fa_merge_h"], mg, count, c.heads);
       } else {
-        FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
-                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW};
-        gpu_.dispatch(pipe_["attn_fa_h"], fa, (denseT + 15u) / 16u, c.kvHeads);
+        gpu_.dispatch(pipe_["attn_fa_h"], fa, (count + 15u) / 16u, c.kvHeads);
       }
       gpu_.barrier();
-    } else {
-      uint32_t kbPer = 0;
-      uint32_t splits = fa_splits(denseT, pos0, kbPer);
-      if (splits > 1) {
-        FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
-                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW, R("part"), kbPer, 0};
-        gpu_.dispatch(pipe_["attn_fa_s"], fa, (denseT + 15u) / 16u, c.kvHeads, splits);
-        gpu_.barrier();
-        FaMergePush mg{R("part"), gateBase, R("attn_o"), splits, denseT, c.heads, QW};
-        gpu_.dispatch(pipe_["attn_fa_merge_h"], mg, denseT, c.heads);
-      } else {
-        FaPush fa{R("qh"), kc, vc, gateBase, R("attn_o"),
-                  c.heads, c.kvHeads, pos0, opt_.capacity, denseT, QW};
-        gpu_.dispatch(pipe_["attn_fa_h"], fa, (denseT + 15u) / 16u, c.kvHeads);
-      }
-      gpu_.barrier();
-    }
+    };
+    // FP16 probabilities are relative to the per-split running maximum.
+    const uint32_t prefix = stableTiles ? q4::dense_prefix(pos0, denseT, QsaTopPools) : denseT;
+    dense(0, prefix);
+    if (prefix < denseT) dense(prefix, denseT - prefix);
   }
   if (denseT < T) {
     const uint64_t qsaScoresBytes = uint64_t(QsaBatch) * ((opt_.capacity + 3u) / 4u) * 4u;

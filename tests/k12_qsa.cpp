@@ -1,5 +1,6 @@
 // 8K QSA counterexample and row parity. No checkpoint or model loading.
 #include "vk.hpp"
+#include "qwen4_prefill.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -30,6 +31,20 @@ float decode(float q) {
 }
 
 void witness() {
+  // Position 2048, Q[0]=20. First 9 blocks have K=1,V=0, the rest
+  // K=0,V=1. Split-K rescales the later partials in float at merge.
+  const float p=std::exp(-20.f/16);
+  auto fp16=[](float x) { return float(static_cast<_Float16>(x)); };
+  auto dense=[&](float weight) { return fp16(.5f*1473*weight/(576+1473*p)); };
+  check(dense(p)!=dense(fp16(p)), "split-K witness");
+  for (uint32_t chunk : {1024u,2048u,4096u}) {
+    const uint32_t start=2048/chunk*chunk;
+    const uint32_t prefix=start==2048 ? 0 : eng::q4::dense_prefix(start,2051-start,K);
+    check(start+prefix==2048 && eng::q4::dense_prefix(start+prefix,3,K)==3, "dense tail partition");
+  }
+  check(eng::q4::dense_prefix(0,1024,K)==1024, "short dense prefix");
+  std::printf("gated dense split %a unsplit %a\n",dense(p),dense(fp16(p)));
+
   // Around 1, adjacent binary16 values are separated by 2^-10.
   auto half=[](float x) { return std::round(x*1024.f)/1024.f; };
   check(half(q0)==half(q1) && decode(q0)!=decode(q1), "lost FP32 Q witness");
