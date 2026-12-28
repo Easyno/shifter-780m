@@ -174,3 +174,14 @@ test-k12-head: $(BUILD)/k12_head
 
 test-k12-head-vulkan: $(BUILD)/k12_head $(BUILD)/spv/.stamp
 	$< --gpu
+
+.PHONY: test-k12-qsa test-k12-qsa-vulkan
+$(BUILD)/k12_qsa: tests/k12_qsa.cpp $(BUILD)/vk.o
+	$(CXX) $(CXXFLAGS) -I$(SRC) $^ -lvulkan -o $@
+
+test-k12-qsa: $(BUILD)/k12_qsa
+	$<
+
+test-k12-qsa-vulkan: $(BUILD)/k12_qsa $(BUILD)/k12_parity $(BUILD)/spv/.stamp
+	$(BUILD)/k12_parity --indexer
+	$(BUILD)/k12_qsa --gpu

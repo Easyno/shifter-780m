@@ -1303,7 +1303,10 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
       QsaTopkPush tk{R("qsa_scores"), R("qsa_sel"), pos0, scoreStride, QsaTopPools};
       gpu_.dispatch(pipe_["q4_qsa_topk"], tk, T);
       gpu_.barrier();
-      if (!verifyMode || !gpu_.info().cooperativeMatrix) {
+      // Grouped WMMA packs Q and P to half and changes the reduction
+      // partition with the other rows' pool selections. Keep SQ5/Q8 on
+      // decode arithmetic, using the existing token dimension of the grid.
+      if (!verifyMode || sq5Q8Verify || !gpu_.info().cooperativeMatrix) {
         const uint32_t chunks = QsaTopPools / 32u; // 16 chunks of 32 pools (128 cells each)
         QsaAttnPush sa{R("q"), kc, vc, R("qsa_sel"), R("part"), gateBase,
                        c.heads, c.kvHeads, pos0, opt_.capacity, chunks, QsaTopPools, QW};
