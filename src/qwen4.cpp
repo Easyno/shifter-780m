@@ -1214,13 +1214,16 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
 
   // 1. QKV+gate projection & indexer QK projection in parallel
   // For decode/verify, launch indexer.qk_proj BEFORE qwen4_linear's quant barrier to fill idle CUs!
+  // rawK survives across rounds, even when the current row still uses
+  // dense attention. Match the four decode FMA chains before FP16 storage.
+  const bool sq5Q8Verify = verifyMode && kvQ8_ && ck_.weight(p + "attention.query").dqBits == 5;
   if (!batchMode) {
-    if (verifyMode) {
+    if (verifyMode && !sq5Q8Verify) {
       Bf16BatchedPush iq{addr(p + "indexer.qk_proj"), cur, R("iqk"), 0ull, H, H, H, 640u, 640u};
       gpu_.dispatch(pipe_.at("gemv_bf16_b" + std::to_string(T)), iq, (640u + 3u) / 4u);
     } else {
       Bf16Push iq{addr(p + "indexer.qk_proj"), cur, R("iqk"), H, 640u};
-      gpu_.dispatch(pipe_["gemv_bf16"], iq, (640u + 3u) / 4u);
+      gpu_.dispatch(pipe_["gemv_bf16"], iq, (640u + 3u) / 4u, T);
     }
     qwen4_linear(p + "attention.query", cur, T, R("big"), QW, 0, 0, 0, false, verifyMode, false, false);
   } else {
@@ -1266,7 +1269,7 @@ void Model::qwen4_record_qsa_layer(const std::string &p, uint32_t attnIdx, uint6
         gpu_.dispatch(pipe_["attn_merge"], mg, c.heads);
       } else {
         const uint32_t chunks = (maxPos + AttnChunk - 1) / AttnChunk;
-        if (kvQ8_ && ck_.weight(p + "attention.query").dqBits == 5) {
+        if (sq5Q8Verify) {
           // WMMA rounds Q, probabilities and dequantized V to half. Use
           // decode arithmetic for all T rows in parallel, sharing K/V.
           AttnPush at{R("q"), kc, vc, R("part"), c.heads, c.kvHeads, pos0 + 1, opt_.capacity, chunks};

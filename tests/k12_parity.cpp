@@ -21,12 +21,11 @@ void finish(vk::Gpu &gpu) {
   gpu.submit_wait();
 }
 
-void projection(vk::Gpu &gpu) {
-  constexpr uint32_t K = 2048, N = 64;
+void projection(vk::Gpu &gpu, uint32_t N = 64) {
+  constexpr uint32_t K = 2048;
   struct P { uint64_t w,x,y; uint32_t k,n; };
   struct Old { uint64_t w,x,y,bias; uint32_t k,ws,xs,n,ys; };
   auto pipe = gpu.pipeline("build/spv/gemv_bf16.spv", sizeof(P));
-  auto old = gpu.pipeline("build/spv/gemv_bf16_b.spv", sizeof(Old), {T,0});
   auto w = gpu.alloc_host(K*N*2,"bf16");
   auto x = gpu.alloc_host(T*K*4,"cur");
   auto ref = gpu.alloc_host(T*N*4,"step");
@@ -34,20 +33,26 @@ void projection(vk::Gpu &gpu) {
   auto prev = gpu.alloc_host(T*N*4,"control");
   std::fill_n(static_cast<uint16_t *>(w.map), K*N, 0x3f80);
   randomize(x);
-  auto last = static_cast<float *>(x.map) + (T-1)*K;
-  std::fill_n(last, K, 0.f);
-  last[0] = 1.f;
-  last[1] = 0x1p-24f;
-  last[4] = -1.f; // lane 0: ((1 + eps) - 1) vs ((1 - 1) + eps)
-  gpu.begin();
-  for (uint32_t t = 0; t < T; ++t)
-    gpu.dispatch(pipe, P{w.address,x.address+t*K*4,ref.address+t*N*4,K,N}, N/4);
-  gpu.dispatch(old, Old{w.address,x.address,prev.address,0,K,K,K,N,N}, N/4);
-  gpu.dispatch(pipe, P{w.address,x.address,out.address,K,N}, N/4,T);
-  finish(gpu);
-  float a = static_cast<float *>(ref.map)[(T-1)*N], b = static_cast<float *>(prev.map)[(T-1)*N];
-  std::printf("BF16 row=4 step=%a legacy=%a\n", a,b);
-  check(a == 0x1p-24f && !std::memcmp(ref.map,out.map,T*N*4), "BF16 row parity");
+  for (uint32_t n=2; n<=T; ++n) {
+    // The indexer's last 128 rows become rawK (FP16). Use a residual
+    // representable even after the FP16 store, not a subnormal.
+    auto last = static_cast<float *>(x.map) + (n-1)*K;
+    std::fill_n(last, K, 0.f);
+    const float mag = N == 640 ? 1024.f : 1.f;
+    last[0] = mag;
+    last[1] = mag * 0x1p-24f;
+    last[4] = -mag;
+    auto old = gpu.pipeline("build/spv/gemv_bf16_b.spv", sizeof(Old), {n,0});
+    gpu.begin();
+    for (uint32_t t=0;t<n;++t)
+      gpu.dispatch(pipe, P{w.address,x.address+t*K*4,ref.address+t*N*4,K,N}, N/4);
+    gpu.dispatch(old, Old{w.address,x.address,prev.address,0,K,K,K,N,N}, N/4);
+    gpu.dispatch(pipe, P{w.address,x.address,out.address,K,N}, N/4,n);
+    finish(gpu);
+    float a = static_cast<float *>(ref.map)[n*N-1], b = static_cast<float *>(prev.map)[n*N-1];
+    std::printf("BF16 N=%u T=%u step=%a legacy=%a\n", N,n,a,b);
+    check(a == last[1] && !std::memcmp(ref.map,out.map,n*N*4), "BF16 row parity");
+  }
   for (auto p : {&w,&x,&ref,&out,&prev}) gpu.free(*p);
 }
 
@@ -184,9 +189,13 @@ void attention(vk::Gpu &gpu) {
   std::puts("Q8 dense attention pos=90,126 T=2..5 OK");
 }
 }
-int main() {
+int main(int argc, char **argv) {
   vk::Gpu gpu;
   std::printf("Device %s\n",gpu.info().name.c_str());
+  if (argc==2 && !std::strcmp(argv[1],"--indexer")) {
+    projection(gpu,640);
+    return 0;
+  }
   projection(gpu);
   convolution(gpu);
   recurrence(gpu);
